@@ -5,7 +5,7 @@ const S = {
   me: null, ov: null, usage: null, adminGroups: null,
   group: +localStorage.getItem('slc.group') || 0,
   period: localStorage.getItem('slc.period') || 'window',
-  tool: '', user: 0, device: 0, model: '', project: '',
+  tool: '', user: 0, device: 0, model: '',
   open: new Set(), live: false, route: location.hash === '#admin' ? 'admin' : 'main',
 };
 const SVC = { claude: 'Claude', codex: 'Codex' };
@@ -132,7 +132,7 @@ async function loadUsage() {
   const [from, to] = periodRange();
   const p = new URLSearchParams({ from, to: to + 60000, tz: -new Date().getTimezoneOffset() });
   if (S.me.user.is_admin && S.group) p.set('group', S.group);
-  for (const k of ['tool', 'user', 'device', 'model', 'project']) if (S[k]) p.set(k, S[k]);
+  for (const k of ['tool', 'user', 'device', 'model']) if (S[k]) p.set(k, S[k]);
   S.usage = await api('/api/usage?' + p);
 }
 
@@ -239,7 +239,7 @@ function loginView() {
 }
 
 // ---------- main ----------
-function clearFilters() { S.user = S.device = 0; S.model = S.project = ''; }
+function clearFilters() { S.user = S.device = 0; S.model = ''; }
 
 function setFilter(patch) {
   Object.assign(S, patch);
@@ -382,7 +382,6 @@ function analytics() {
   if (S.user) chips.push(chip(userName(S.user), () => setFilter({ user: 0, device: 0 })));
   if (S.device) chips.push(chip((devById(S.device) || {}).name || 'устройство', () => setFilter({ device: 0 })));
   if (S.model) chips.push(chip(S.model, () => setFilter({ model: '' })));
-  if (S.project) chips.push(chip(S.project, () => setFilter({ project: '' })));
   if (chips.length) sec.append(h('div', { class: 'filters' }, chips));
   if (S.device && devById(S.device)) sec.append(devicePanel(devById(S.device)));
   if (!u) return sec;
@@ -405,7 +404,6 @@ function analytics() {
 
   const grid = h('div', { class: 'grid2' });
   grid.append(aggTable('Модели', u.by_model, r => r.key || '—', r => setFilter({ model: S.model === r.key ? '' : r.key })));
-  grid.append(aggTable('Проекты', u.by_project, r => r.key || '—', r => setFilter({ project: S.project === r.key ? '' : r.key })));
   if (!S.device) grid.append(aggTable('Устройства', u.by_device, r => { const d = devById(+r.key); return d ? d.name + ' · ' + userName(d.user_id) : '#' + r.key; },
     r => { const d = devById(+r.key); if (d) setFilter({ device: d.id, user: d.user_id }); }));
   grid.append(sessionsTable(u));
@@ -442,23 +440,26 @@ function sessionsTable(u) {
         const m = meta[r.key] || {};
         const d = devById(m.device_id);
         const inAll = r.in + r.cr + r.cw + r.cw1h;
-        return h('tr', { 'data-tip': `${r.key}\n${m.model || ''}\n${new Date(r.first).toLocaleString('ru-RU')}` },
-          h('td', {}, r.key2 || '—', h('div', { class: 'faint', style: { fontSize: '11px' } }, [SVC[m.tool], d && d.name, m.model].filter(Boolean).join(' · '))),
+        return h('tr', {},
+          h('td', {}, fmtWhen(r.first), h('div', { class: 'faint', style: { fontSize: '11px' } }, [SVC[m.tool], d && d.name, m.model].filter(Boolean).join(' · '))),
           h('td', {}, fmtUsd(r.cost)), h('td', { class: 'muted' }, fmtInt(r.n)), h('td', { class: 'muted' }, dur(r)),
           h('td', { class: 'muted' }, inAll ? fmtPct(r.cr / inAll * 100, 0) : '—'));
       })) : h('div', { class: 'empty' }, 'нет данных'));
 }
 
+const CAT = { shell: 'терминал', read: 'чтение файлов', edit: 'правка файлов', search: 'поиск', web: 'веб', image: 'генерация изображений',
+  subagent: 'субагенты', mcp: 'MCP', other: 'прочее' };
 function callsTable(calls) {
-  const max = Math.max(...calls.map(c => c.n), 1);
-  const isImg = n => /image/i.test(n);
+  const merged = new Map();
+  for (const c of calls) { const k = CAT[c.name] ? c.name : 'other'; merged.set(k, (merged.get(k) || 0) + c.n); }
+  const rows = [...merged].sort((a, b) => b[1] - a[1]);
+  const max = Math.max(...rows.map(r => r[1]), 1);
   return h('div', { class: 'tbl' },
-    h('h3', {}, 'Инструменты', h('span', { class: 'sp' }),
-      calls.some(c => isImg(c.name)) ? h('span', {}, 'изображений: ' + calls.filter(c => isImg(c.name)).reduce((a, c) => a + c.n, 0)) : null),
-    calls.length ? h('table', {},
-      calls.map(c => h('tr', {},
-        h('td', { class: 'meter', style: { '--w': (c.n / max * 100).toFixed(1) + '%' } }, c.name, h('span', { class: 'faint' }, ' · ' + (SVC[c.tool] || c.tool))),
-        h('td', {}, fmtInt(c.n))))) :
+    h('h3', {}, 'Инструменты'),
+    rows.length ? h('table', {},
+      rows.map(([k, n]) => h('tr', {},
+        h('td', { class: 'meter', style: { '--w': (n / max * 100).toFixed(1) + '%' } }, CAT[k]),
+        h('td', {}, fmtInt(n))))) :
       h('div', { class: 'empty' }, 'нет данных'));
 }
 

@@ -39,6 +39,7 @@ type Server struct {
 	tracker  *tracker
 	releases *releases
 	agents   *agentRegistry
+	sessKey  []byte
 }
 
 func New(cfg Config) (*Server, error) {
@@ -49,7 +50,7 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, db: db, hub: newHub()}
+	s := &Server{cfg: cfg, db: db, hub: newHub(), sessKey: sessionKey(db)}
 	s.tracker = newTracker(s)
 	s.agents = newAgentRegistry(s)
 	s.releases = newReleases(s)

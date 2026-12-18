@@ -2,8 +2,10 @@ package agent
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -37,13 +39,6 @@ func parseTS(s string) int64 {
 	return t.UnixMilli()
 }
 
-func project(cwd string) string {
-	if cwd == "" {
-		return ""
-	}
-	cwd = strings.TrimRight(strings.ReplaceAll(cwd, "\\", "/"), "/")
-	return filepath.Base(cwd)
-}
 
 // ---- Claude Code: <claude>/projects/<project>/<session>.jsonl ----
 
@@ -136,7 +131,7 @@ func (t *tailer) parseClaude(line []byte, ctx *fileCtx, out *parsed) {
 		key = l.UUID
 	}
 	e := proto.Event{
-		Key: "c:" + key, Tool: "claude", TS: ts, Model: m.Model, Session: ctx.Session, Project: project(ctx.Cwd),
+		Key: "c:" + key, Tool: "claude", TS: ts, Model: m.Model, Session: t.sessionHash(ctx.Session),
 		Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheW5m: u.CacheCreate,
 		Subagent: l.IsSidechain, Host: r.Host, KeyPrefix: r.KeyPrefix, Backfill: bf,
 	}
@@ -157,8 +152,7 @@ func (t *tailer) parseClaude(line []byte, ctx *fileCtx, out *parsed) {
 	}
 	for _, c := range m.Content {
 		if (c.Type == "tool_use" || c.Type == "server_tool_use") && c.ID != "" && c.Name != "" {
-			out.calls = append(out.calls, proto.ToolCall{ID: c.ID, Tool: "claude", TS: ts, Name: c.Name,
-				Session: ctx.Session, Project: project(ctx.Cwd), Host: r.Host, Backfill: bf})
+			out.calls = append(out.calls, proto.ToolCall{ID: c.ID, Tool: "claude", TS: ts, Name: proto.ToolCategory(c.Name), Host: r.Host, Backfill: bf})
 		}
 	}
 }
@@ -308,7 +302,7 @@ func (t *tailer) parseCodex(line []byte, ctx *fileCtx, out *parsed) {
 			sess = u.SessionID
 		}
 		out.events = append(out.events, proto.Event{
-			Key: "x:" + u.ResponseID, Tool: "codex", TS: ts, Model: ctx.Model, Session: sess, Project: project(ctx.Cwd),
+			Key: "x:" + u.ResponseID, Tool: "codex", TS: ts, Model: ctx.Model, Session: t.sessionHash(sess),
 			Input: in, Output: u.Usage.Output, CacheRead: cached, CacheW5m: u.Usage.CacheW, Reasoning: u.Usage.Reasoning,
 			Effort: ctx.Effort, Subagent: ctx.Sub, Host: r.Host, KeyPrefix: r.KeyPrefix, Backfill: bf,
 		})
@@ -339,7 +333,17 @@ func (t *tailer) parseCodex(line []byte, ctx *fileCtx, out *parsed) {
 		if id == "" || name == "" {
 			return
 		}
-		out.calls = append(out.calls, proto.ToolCall{ID: "x:" + id, Tool: "codex", TS: ts, Name: name,
-			Session: ctx.Session, Project: project(ctx.Cwd), Host: r.Host, Backfill: bf})
+		out.calls = append(out.calls, proto.ToolCall{ID: "x:" + id, Tool: "codex", TS: ts, Name: proto.ToolCategory(name), Host: r.Host, Backfill: bf})
 	}
+}
+
+// sessionHash turns a session id into an opaque value: stable on this device
+// (so usage can be grouped by session) but meaningless anywhere else.
+func (t *tailer) sessionHash(id string) string {
+	if id == "" {
+		return ""
+	}
+	m := hmac.New(sha256.New, []byte(t.cfg.Salt))
+	m.Write([]byte(id))
+	return hex.EncodeToString(m.Sum(nil))[:16]
 }

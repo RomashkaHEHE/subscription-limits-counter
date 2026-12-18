@@ -1,7 +1,8 @@
 // Package proto holds the wire types shared by the agent and the server.
 //
-// The agent never sends prompt or response text: only token counts, model
-// names, tool names, the project folder name and the provider route.
+// The agent never sends prompt or response text, project names, real session
+// ids or tool names: only token counts, model names, tool categories, an
+// opaque per-device session hash and the provider route.
 package proto
 
 // Version of the agent<->server protocol. Bump on incompatible changes; the
@@ -14,8 +15,7 @@ type Event struct {
 	Tool      string `json:"tool"`          // "claude" | "codex"
 	TS        int64  `json:"ts"`            // unix ms
 	Model     string `json:"model"`         //
-	Session   string `json:"session"`       // agent session id
-	Project   string `json:"project"`       // basename of the working directory
+	Session   string `json:"session"`       // opaque hash of the session id, keyed per device
 	Input     int64  `json:"in"`            // uncached input tokens
 	Output    int64  `json:"out"`           // output tokens (reasoning included)
 	CacheRead int64  `json:"cr"`            // cached input tokens
@@ -30,16 +30,14 @@ type Event struct {
 	Backfill  bool   `json:"bf,omitempty"`  // read from history at install time, not live
 }
 
-// ToolCall is one tool invocation by the model (name only, never arguments).
+// ToolCall is one tool invocation by the model: only its category.
 type ToolCall struct {
-	ID      string `json:"id"`
-	Tool    string `json:"tool"` // claude | codex
-	TS      int64  `json:"ts"`
-	Name    string `json:"name"`
-	Session string `json:"session"`
-	Project string `json:"project"`
-	Host    string `json:"host"`
-	Backfill bool  `json:"bf,omitempty"`
+	ID       string `json:"id"`
+	Tool     string `json:"tool"` // claude | codex
+	TS       int64  `json:"ts"`
+	Name     string `json:"name"` // a ToolCategory, never the real tool name
+	Host     string `json:"host"`
+	Backfill bool   `json:"bf,omitempty"`
 }
 
 // AgentMsg is sent agent -> server over the websocket.

@@ -337,12 +337,12 @@ func (s *Server) ingest(dev, gid int64, events []proto.Event, calls []proto.Tool
 			e.Backfill = e.Backfill && oldBackfill
 		}
 		cost := eventCost(e)
-		_, err = tx.Exec(`INSERT INTO events(device_id, key, tool, ts, model, session, project, input, output, cr, cw, cw1h, rs, ws, sub, effort, host, kp, backfill, cost)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		_, err = tx.Exec(`INSERT INTO events(device_id, key, tool, ts, model, session, input, output, cr, cw, cw1h, rs, ws, sub, effort, host, kp, backfill, cost)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(device_id, key) DO UPDATE SET input=excluded.input, output=excluded.output, cr=excluded.cr, cw=excluded.cw, cw1h=excluded.cw1h,
 			rs=excluded.rs, ws=excluded.ws, cost=excluded.cost, backfill=excluded.backfill,
 			model=CASE WHEN excluded.model<>'' THEN excluded.model ELSE model END`,
-			dev, e.Key, e.Tool, e.TS, e.Model, e.Session, e.Project, e.Input, e.Output, e.CacheRead, e.CacheW5m, e.CacheW1h,
+			dev, e.Key, e.Tool, e.TS, e.Model, hashSession(s.sessKey, e.Session), e.Input, e.Output, e.CacheRead, e.CacheW5m, e.CacheW1h,
 			e.Reasoning, e.WebSearch, b2i(e.Subagent), e.Effort, e.Host, e.KeyPrefix, b2i(e.Backfill), cost)
 		if err != nil {
 			return err
@@ -356,8 +356,8 @@ func (s *Server) ingest(dev, gid int64, events []proto.Event, calls []proto.Tool
 		if c.ID == "" || c.Name == "" || !s.hostAllowed(c.Host) {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO calls(device_id, id, tool, ts, name, session, project, backfill) VALUES(?,?,?,?,?,?,?,?)`,
-			dev, c.ID, c.Tool, c.TS, c.Name, c.Session, c.Project, b2i(c.Backfill)); err != nil {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO calls(device_id, id, tool, ts, name, backfill) VALUES(?,?,?,?,?,?)`,
+			dev, c.ID, c.Tool, c.TS, proto.ToolCategory(c.Name), b2i(c.Backfill)); err != nil {
 			return err
 		}
 	}

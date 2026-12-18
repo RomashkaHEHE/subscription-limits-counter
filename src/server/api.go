@@ -349,10 +349,6 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		where += ` AND model=?`
 		args = append(args, m)
 	}
-	if p := q.Get("project"); p != "" {
-		where += ` AND project=?`
-		args = append(args, p)
-	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
@@ -381,11 +377,10 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		"totals":    totals,
 		"by_device": query(`device_id`, 1, `ORDER BY 9 DESC`),
 		"by_model":  query(`model`, 1, `ORDER BY 9 DESC`),
-		"by_project": query(`project`, 1, `ORDER BY 9 DESC LIMIT 30`),
 		"by_tool":   query(`tool`, 1, `ORDER BY 9 DESC`),
 		"by_effort": query(`effort`, 1, `ORDER BY 9 DESC`),
 		"series":    query(bexpr+`, device_id`, 2, `ORDER BY 1`),
-		"sessions":  query(`session, project`, 2, `ORDER BY 10 DESC LIMIT 20`),
+		"sessions":  query(`session`, 1, `ORDER BY 9 DESC LIMIT 20`),
 	}
 	// session -> device / tool, for the sessions table
 	type sessMeta struct {
@@ -418,10 +413,6 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if t := q.Get("tool"); t == "claude" || t == "codex" {
 		cwhere += ` AND tool=?`
 		cargs = append(cargs, t)
-	}
-	if p := q.Get("project"); p != "" {
-		cwhere += ` AND project=?`
-		cargs = append(cargs, p)
 	}
 	type callAgg struct {
 		Name  string `json:"name"`

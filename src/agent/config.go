@@ -24,6 +24,7 @@ type Config struct {
 	Tray     bool   `json:"tray"`
 	Backfill bool   `json:"backfill"`
 	Since    int64  `json:"since"` // unix ms of installation: older events are history
+	Salt     string `json:"salt"`  // local secret for session hashes; never sent
 
 	// Cached from the server so the agent works offline after a restart.
 	ProviderHosts []string `json:"provider_hosts"`

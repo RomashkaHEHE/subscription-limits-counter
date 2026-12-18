@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"log"
 	"net"
@@ -45,6 +47,10 @@ type Agent struct {
 }
 
 func New(cfg *Config) *Agent {
+	if cfg.Salt == "" {
+		cfg.Salt = randomHex(32)
+		cfg.Save()
+	}
 	return &Agent{cfg: cfg, tail: newTailer(cfg), acks: make(chan int64, 8), connUp: make(chan struct{}, 1), quit: make(chan struct{})}
 }
 
@@ -375,4 +381,10 @@ func (a *Agent) pump(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
 }

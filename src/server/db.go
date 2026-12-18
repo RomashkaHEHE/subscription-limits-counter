@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"slc/internal/proto"
 )
 
 const schema = `
@@ -59,7 +62,6 @@ CREATE TABLE IF NOT EXISTS events (
   ts INTEGER NOT NULL,
   model TEXT NOT NULL,
   session TEXT NOT NULL,
-  project TEXT NOT NULL,
   input INTEGER NOT NULL, output INTEGER NOT NULL,
   cr INTEGER NOT NULL, cw INTEGER NOT NULL, cw1h INTEGER NOT NULL,
   rs INTEGER NOT NULL, ws INTEGER NOT NULL,
@@ -77,8 +79,6 @@ CREATE TABLE IF NOT EXISTS calls (
   tool TEXT NOT NULL,
   ts INTEGER NOT NULL,
   name TEXT NOT NULL,
-  session TEXT NOT NULL,
-  project TEXT NOT NULL,
   backfill INTEGER NOT NULL,
   PRIMARY KEY (device_id, id)
 );
@@ -128,7 +128,84 @@ func openDB(path string) (*sql.DB, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
+	if err := migrate(db); err != nil {
+		return nil, err
+	}
 	return db, nil
+}
+
+func hasColumn(db *sql.DB, table, col string) bool {
+	var n int
+	db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, table, col).Scan(&n)
+	return n > 0
+}
+
+// migrate brings old databases to the anonymized schema: no project names,
+// no real session ids, tool categories instead of tool names.
+func migrate(db *sql.DB) error {
+	if !hasColumn(db, "events", "project") {
+		return nil
+	}
+	key := sessionKey(db)
+	rows, err := db.Query(`SELECT DISTINCT session FROM events`)
+	if err != nil {
+		return err
+	}
+	var sess []string
+	for rows.Next() {
+		var s string
+		rows.Scan(&s)
+		sess = append(sess, s)
+	}
+	rows.Close()
+	for _, s := range sess {
+		db.Exec(`UPDATE events SET session=? WHERE session=?`, hashSession(key, s), s)
+	}
+	rows, err = db.Query(`SELECT DISTINCT name FROM calls`)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for rows.Next() {
+		var s string
+		rows.Scan(&s)
+		names = append(names, s)
+	}
+	rows.Close()
+	for _, n := range names {
+		db.Exec(`UPDATE calls SET name=? WHERE name=?`, proto.ToolCategory(n), n)
+	}
+	for _, q := range []string{
+		`ALTER TABLE events DROP COLUMN project`,
+		`ALTER TABLE calls DROP COLUMN project`,
+		`ALTER TABLE calls DROP COLUMN session`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			return err
+		}
+	}
+	db.Exec(`VACUUM`)
+	return nil
+}
+
+// sessionKey is a server secret: session ids are hashed again on arrival, so
+// even an old or modified agent cannot get a real session id stored.
+func sessionKey(db *sql.DB) []byte {
+	var v string
+	if db.QueryRow(`SELECT v FROM meta WHERE k='session_key'`).Scan(&v) != nil {
+		v = randHex(32)
+		db.Exec(`INSERT INTO meta(k, v) VALUES('session_key', ?)`, v)
+	}
+	return []byte(v)
+}
+
+func hashSession(key []byte, s string) string {
+	if s == "" {
+		return ""
+	}
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(s))
+	return hex.EncodeToString(m.Sum(nil))[:16]
 }
 
 func now() int64 { return time.Now().UnixMilli() }
