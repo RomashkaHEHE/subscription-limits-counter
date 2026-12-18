@@ -163,8 +163,12 @@ func (a *Agent) connLoop(ctx context.Context) {
 		}
 		if errors.Is(err, errRevoked) {
 			log.Println("device was removed on the server; exiting")
-			os.Remove(configPath())
-			removeAutostart()
+			// A reinstall on this computer may have written a new config with a
+			// new token meanwhile: only clean up if the config is still ours.
+			if cur, err := LoadConfig(); err == nil && cur.Token == a.cfg.Token {
+				os.Remove(configPath())
+				removeAutostart()
+			}
 			a.Quit()
 			return
 		}
@@ -199,7 +203,7 @@ func (a *Agent) session(ctx context.Context) error {
 	c.SetReadLimit(1 << 20)
 	defer c.CloseNow()
 	host, _ := os.Hostname()
-	if err := wsjson.Write(ctx, c, proto.AgentMsg{Type: "hello", Version: Version, Protocol: proto.Protocol, OS: runtime.GOOS, Arch: runtime.GOARCH, Hostname: host}); err != nil {
+	if err := wsjson.Write(ctx, c, proto.AgentMsg{Type: "hello", Version: Version, Protocol: proto.Protocol, OS: runtime.GOOS, Arch: runtime.GOARCH, Hostname: host, Machine: MachineID()}); err != nil {
 		return err
 	}
 	a.connMu.Lock()

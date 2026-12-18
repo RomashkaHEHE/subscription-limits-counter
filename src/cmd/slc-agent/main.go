@@ -74,7 +74,7 @@ func setup(args []string) int {
 	}
 	stopRunning()
 
-	body, _ := json.Marshal(proto.EnrollRequest{Code: *code, Name: *name, OS: runtime.GOOS, Arch: runtime.GOARCH, Hostname: host, Tray: *tray})
+	body, _ := json.Marshal(proto.EnrollRequest{Code: *code, Name: *name, OS: runtime.GOOS, Arch: runtime.GOARCH, Hostname: host, Machine: agent.MachineID(), Tray: *tray})
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Post(srv+"/api/agent/enroll", "application/json", bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Сервер недоступен:", err)
@@ -109,6 +109,9 @@ func setup(args []string) int {
 		fmt.Fprintln(os.Stderr, "Не удалось запустить агент:", err)
 	}
 
+	if er.Reused {
+		fmt.Printf("\nЭтот компьютер уже был подключён: устройство обновлено, новое не создано.\n")
+	}
 	fmt.Printf("\nГотово: «%s» → %s / %s\n", *name, er.Group, er.User)
 	for _, l := range agent.DetectSummary(er.ProviderHosts) {
 		fmt.Println("  " + l)

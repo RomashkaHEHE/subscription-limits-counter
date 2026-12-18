@@ -27,3 +27,5 @@ func StartDetached(exe string) error {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
 	return cmd.Start()
 }
+
+func windowsMachineGUID() string { return "" }

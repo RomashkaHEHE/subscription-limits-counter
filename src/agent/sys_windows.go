@@ -78,3 +78,13 @@ func StartAfterSetup(exe string) error { return nil }
 func OpenURL(u string) {
 	exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
 }
+
+func windowsMachineGUID() string {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Cryptography`, registry.QUERY_VALUE|registry.WOW64_64KEY)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	v, _, _ := k.GetStringValue("MachineGuid")
+	return v
+}

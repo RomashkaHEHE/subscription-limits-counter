@@ -50,6 +50,7 @@ type AgentMsg struct {
 	OS       string `json:"os,omitempty"`
 	Arch     string `json:"arch,omitempty"`
 	Hostname string `json:"hostname,omitempty"`
+	Machine  string `json:"machine,omitempty"` // hashed OS machine id
 
 	// batch
 	Seq    int64      `json:"seq,omitempty"`
@@ -122,6 +123,7 @@ type EnrollRequest struct {
 	OS       string `json:"os"`
 	Arch     string `json:"arch"`
 	Hostname string `json:"hostname"`
+	Machine  string `json:"machine"` // hashed OS machine id: one device per computer and user
 	Tray     bool   `json:"tray"`
 }
 
@@ -129,6 +131,7 @@ type EnrollRequest struct {
 type EnrollResponse struct {
 	DeviceID int64  `json:"device_id"`
 	Token    string `json:"token"`
+	Reused   bool   `json:"reused"` // this computer was already registered: same device, new token
 	User     string `json:"user"`
 	Group    string `json:"group"`
 	ProviderHosts []string `json:"provider_hosts"`

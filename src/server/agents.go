@@ -47,20 +47,38 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := "slcd-" + randHex(24)
-	res, err := tx.Exec(`INSERT INTO devices(user_id, name, os, arch, hostname, token_hash, tray, created) VALUES(?,?,?,?,?,?,?,?)`,
-		uid, req.Name, req.OS, req.Arch, req.Hostname, hashKey(tok), b2i(req.Tray), now())
-	if err != nil {
-		writeErr(w, 500, "db")
-		return
+	req.Machine = strings.TrimSpace(req.Machine)
+	// One computer = one device per user: a reinstall takes over the old device.
+	var id int64
+	reused := false
+	if req.Machine != "" {
+		if tx.QueryRow(`SELECT id FROM devices WHERE user_id=? AND machine=? ORDER BY revoked, id DESC LIMIT 1`, uid, req.Machine).Scan(&id) == nil {
+			reused = true
+			if _, err := tx.Exec(`UPDATE devices SET name=?, os=?, arch=?, hostname=?, token_hash=?, tray=?, revoked=0 WHERE id=?`,
+				req.Name, req.OS, req.Arch, req.Hostname, hashKey(tok), b2i(req.Tray), id); err != nil {
+				writeErr(w, 500, "db")
+				return
+			}
+		}
 	}
-	id, _ := res.LastInsertId()
+	if !reused {
+		res, err := tx.Exec(`INSERT INTO devices(user_id, name, os, arch, hostname, machine, token_hash, tray, created) VALUES(?,?,?,?,?,?,?,?,?)`,
+			uid, req.Name, req.OS, req.Arch, req.Hostname, req.Machine, hashKey(tok), b2i(req.Tray), now())
+		if err != nil {
+			writeErr(w, 500, "db")
+			return
+		}
+		id, _ = res.LastInsertId()
+	}
 	tx.Exec(`UPDATE enroll SET used=1 WHERE code=?`, req.Code)
 	if tx.Commit() != nil {
 		writeErr(w, 500, "db")
 		return
 	}
+	s.agents.kick(id)
+	s.mergeDuplicates(id)
 	s.notifyDevice(id)
-	writeJSON(w, 201, proto.EnrollResponse{DeviceID: id, Token: tok, User: uname, Group: gname, ProviderHosts: s.cfg.ProviderHosts, DashboardURL: s.cfg.PublicURL})
+	writeJSON(w, 201, proto.EnrollResponse{DeviceID: id, Token: tok, Reused: reused, User: uname, Group: gname, ProviderHosts: s.cfg.ProviderHosts, DashboardURL: s.cfg.PublicURL})
 }
 
 // ---- connected agents ----
@@ -116,6 +134,17 @@ func (a *agentRegistry) revoke(dev int64) {
 		default:
 		}
 		time.AfterFunc(2*time.Second, c.cancel)
+	}
+}
+
+// kick drops a connection without telling the agent it was removed (used
+// when the same computer re-registers: its old token simply stops working).
+func (a *agentRegistry) kick(dev int64) {
+	a.mu.Lock()
+	c := a.conns[dev]
+	a.mu.Unlock()
+	if c != nil {
+		c.cancel()
 	}
 }
 
@@ -267,6 +296,12 @@ func (a *agentRegistry) handleWS(w http.ResponseWriter, r *http.Request) {
 			a.offerUpdateLocked(c)
 			a.mu.Unlock()
 			a.s.db.Exec(`UPDATE devices SET version=?, os=?, arch=?, hostname=?, last_seen=? WHERE id=?`, m.Version, m.OS, m.Arch, m.Hostname, now(), dev)
+			if m.Machine != "" {
+				a.s.db.Exec(`UPDATE devices SET machine=? WHERE id=?`, m.Machine, dev)
+				if a.s.mergeDuplicates(dev) {
+					a.s.hub.notify(gid)
+				}
+			}
 		case "batch":
 			if err := a.s.ingest(dev, gid, m.Events, m.Calls); err != nil {
 				log.Printf("device %d ingest: %v", dev, err)
@@ -377,4 +412,55 @@ func hostOf(raw string) string {
 		return ""
 	}
 	return strings.ToLower(u.Hostname())
+}
+
+// mergeDuplicates folds other devices of the same user on the same computer
+// into keep: by machine id, or, for devices registered before machine ids
+// existed, by hostname/OS/arch. Their history moves over without doubling
+// (events are keyed by request id). Returns true if anything was merged.
+func (s *Server) mergeDuplicates(keep int64) bool {
+	var uid int64
+	var machine, host, osName, arch string
+	if s.db.QueryRow(`SELECT user_id, machine, hostname, os, arch FROM devices WHERE id=?`, keep).Scan(&uid, &machine, &host, &osName, &arch) != nil || machine == "" {
+		return false
+	}
+	rows, err := s.db.Query(`SELECT id FROM devices WHERE user_id=? AND id<>? AND (machine=? OR (machine='' AND hostname=? AND hostname<>'' AND os=? AND arch=?))`,
+		uid, keep, machine, host, osName, arch)
+	if err != nil {
+		return false
+	}
+	var olds []int64
+	for rows.Next() {
+		var id int64
+		rows.Scan(&id)
+		olds = append(olds, id)
+	}
+	rows.Close()
+	for _, old := range olds {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return false
+		}
+		for _, q := range []string{
+			`UPDATE OR IGNORE events SET device_id=? WHERE device_id=?`,
+			`UPDATE OR IGNORE calls SET device_id=? WHERE device_id=?`,
+			`UPDATE attrib_log SET device_id=? WHERE device_id=?`,
+			`INSERT INTO attrib(window_id, device_id, pct) SELECT window_id, ?, pct FROM attrib WHERE device_id=? ON CONFLICT(window_id, device_id) DO UPDATE SET pct=pct+excluded.pct`,
+		} {
+			if _, err := tx.Exec(q, keep, old); err != nil {
+				tx.Rollback()
+				log.Printf("merge device %d into %d: %v", old, keep, err)
+				return false
+			}
+		}
+		for _, q := range []string{`DELETE FROM events WHERE device_id=?`, `DELETE FROM calls WHERE device_id=?`, `DELETE FROM attrib WHERE device_id=?`, `DELETE FROM devices WHERE id=?`} {
+			tx.Exec(q, old)
+		}
+		if err := tx.Commit(); err != nil {
+			return false
+		}
+		s.agents.kick(old)
+		log.Printf("merged duplicate device %d into %d", old, keep)
+	}
+	return len(olds) > 0
 }

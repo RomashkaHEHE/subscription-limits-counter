@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS devices (
   tray INTEGER NOT NULL DEFAULT 1,
   paused INTEGER NOT NULL DEFAULT 0,
   detect TEXT NOT NULL DEFAULT '',
+  machine TEXT NOT NULL DEFAULT '',
   revoked INTEGER NOT NULL DEFAULT 0,
   created INTEGER NOT NULL,
   last_seen INTEGER NOT NULL DEFAULT 0
@@ -157,6 +158,9 @@ func hasColumn(db *sql.DB, table, col string) bool {
 // migrate brings old databases to the anonymized schema: no project names,
 // no real session ids, tool categories instead of tool names.
 func migrate(db *sql.DB) error {
+	if !hasColumn(db, "devices", "machine") {
+		db.Exec(`ALTER TABLE devices ADD COLUMN machine TEXT NOT NULL DEFAULT ''`)
+	}
 	if !hasColumn(db, "windows", "att_pct") {
 		db.Exec(`ALTER TABLE windows ADD COLUMN att_pct REAL NOT NULL DEFAULT 0`)
 		db.Exec(`ALTER TABLE windows ADD COLUMN att_cost REAL NOT NULL DEFAULT 0`)
