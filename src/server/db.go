@@ -94,7 +94,9 @@ CREATE TABLE IF NOT EXISTS windows (
   end_ts INTEGER,
   used REAL NOT NULL,
   first_used REAL NOT NULL,
-  reason TEXT NOT NULL DEFAULT ''
+  reason TEXT NOT NULL DEFAULT '',
+  att_pct REAL NOT NULL DEFAULT 0,
+  att_cost REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS windows_g ON windows(group_id, service, kind);
 CREATE TABLE IF NOT EXISTS attrib (
@@ -103,6 +105,18 @@ CREATE TABLE IF NOT EXISTS attrib (
   pct REAL NOT NULL,
   PRIMARY KEY (window_id, device_id)
 );
+CREATE TABLE IF NOT EXISTS attrib_log (
+  window_id INTEGER NOT NULL,
+  ts INTEGER NOT NULL,
+  device_id INTEGER NOT NULL, -- 0 = not tracked by any device
+  model TEXT NOT NULL,
+  session TEXT NOT NULL,
+  pct REAL NOT NULL,
+  cost REAL NOT NULL,
+  over INTEGER NOT NULL -- 1 = spent after the share was exhausted
+);
+CREATE INDEX IF NOT EXISTS attrib_log_w ON attrib_log(window_id);
+CREATE INDEX IF NOT EXISTS attrib_log_ts ON attrib_log(ts);
 CREATE TABLE IF NOT EXISTS used_history (
   group_id INTEGER NOT NULL,
   service TEXT NOT NULL,
@@ -143,6 +157,10 @@ func hasColumn(db *sql.DB, table, col string) bool {
 // migrate brings old databases to the anonymized schema: no project names,
 // no real session ids, tool categories instead of tool names.
 func migrate(db *sql.DB) error {
+	if !hasColumn(db, "windows", "att_pct") {
+		db.Exec(`ALTER TABLE windows ADD COLUMN att_pct REAL NOT NULL DEFAULT 0`)
+		db.Exec(`ALTER TABLE windows ADD COLUMN att_cost REAL NOT NULL DEFAULT 0`)
+	}
 	if !hasColumn(db, "events", "project") {
 		return nil
 	}

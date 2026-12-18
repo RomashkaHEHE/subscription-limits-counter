@@ -118,8 +118,8 @@ function periodRange() {
   // current 7-day window(s)
   let start = 0;
   for (const s of (S.ov && S.ov.services) || []) {
-    if (S.tool && s.id !== S.tool) continue;
-    for (const w of s.windows) if (w.kind === '7d' && (!start || w.start < start)) start = w.start;
+    if (s.id !== curSvc()) continue;
+    for (const w of s.windows) if ((w.kind === '7d' || s.windows.length === 1) && (!start || w.start < start)) start = w.start;
   }
   return [start || now - 7 * 864e5, now];
 }
@@ -132,7 +132,8 @@ async function loadUsage() {
   const [from, to] = periodRange();
   const p = new URLSearchParams({ from, to: to + 60000, tz: -new Date().getTimezoneOffset() });
   if (S.me.user.is_admin && S.group) p.set('group', S.group);
-  for (const k of ['tool', 'user', 'device', 'model']) if (S[k]) p.set(k, S[k]);
+  p.set('service', curSvc());
+  for (const k of ['user', 'device', 'model']) if (S[k]) p.set(k, S[k]);
   S.usage = await api('/api/usage?' + p);
 }
 
@@ -281,22 +282,22 @@ function windowBlock(s, w) {
   // per-user parts
   const byUser = new Map();
   for (const p of w.parts) {
-    const u = byUser.get(p.user_id) || { pct: 0, cost: 0, tokens: 0, devs: [] };
-    u.pct += p.pct; u.cost += p.cost; u.tokens += p.tokens; u.devs.push(p);
+    const u = byUser.get(p.user_id) || { pct: 0, over: 0, devs: [] };
+    u.pct += p.pct; u.over += p.over || 0; u.devs.push(p);
     byUser.set(p.user_id, u);
   }
   const segs = [];
   for (const u of users()) {
     const x = byUser.get(u.id);
     if (!x || x.pct <= 0.01) continue;
-    segs.push(h('i', { style: { width: x.pct + '%', background: userColor(u.id) }, 'data-tip': `${u.name}: ${fmtPct(x.pct)} · ≈${fmtUsd(x.cost)}` }));
+    segs.push(h('i', { style: { width: x.pct + '%', background: userColor(u.id) }, 'data-tip': `${u.name}: ${pp(x.pct)}` }));
   }
   if (w.before > 0.01) segs.unshift(h('i', { class: 'before', style: { width: w.before + '%' }, 'data-tip': `до начала мониторинга: ${fmtPct(w.before)}` }));
   if (w.untracked > 0.01) segs.push(h('i', { class: 'untracked', style: { width: w.untracked + '%' }, 'data-tip': `без устройства с мониторингом: ${fmtPct(w.untracked)}` }));
 
   const rows = [];
   for (const u of users()) {
-    const x = byUser.get(u.id) || { pct: 0, cost: 0, tokens: 0, devs: [] };
+    const x = byUser.get(u.id) || { pct: 0, over: 0, devs: [] };
     const open = S.open.has(u.id);
     const online = u.devices.some(d => d.online);
     rows.push(h('tr', { class: 'u', onclick: () => {
@@ -306,16 +307,16 @@ function windowBlock(s, w) {
       h('td', {}, h('span', { class: 'caret' }, u.devices.length ? (open ? '▾' : '▸') : ''),
         h('span', { class: 'sw', style: { background: userColor(u.id) } }), u.name,
         online ? h('span', { class: 'dot on', 'data-tip': 'есть устройства онлайн' }) : null),
-      h('td', { class: 'n' }, x.pct > 0 ? fmtPct(x.pct) : h('span', { class: 'faint' }, '0%')),
-      h('td', { class: 'n muted' }, x.cost ? '≈' + fmtUsd(x.cost) : '')));
+      h('td', { class: 'n' }, x.pct > 0 ? pp(x.pct) : h('span', { class: 'faint' }, '0%')),
+      h('td', { class: 'n faint', 'data-tip': x.over > 0.005 ? 'потрачено сверх исчерпанной доли (оценка)' : null }, x.over > 0.005 ? '+' + pp(x.over) : '')));
     if (open) {
       for (const d of u.devices.filter(d => !d.revoked || x.devs.some(p => p.device_id === d.id))) {
-        const p = x.devs.find(p => p.device_id === d.id) || { pct: 0, cost: 0 };
+        const p = x.devs.find(p => p.device_id === d.id) || { pct: 0, over: 0 };
         rows.push(h('tr', { class: 'd', onclick: e => { e.stopPropagation(); setFilter({ device: S.device === d.id ? 0 : d.id, user: u.id }); } },
           h('td', {}, h('span', { class: 'sw', style: { background: devColor(d.id) } }), d.name,
             h('span', { class: 'dot' + (d.online ? ' on' : ''), 'data-tip': d.online ? 'онлайн' : 'был ' + fmtAgo(d.last_seen) })),
-          h('td', { class: 'n' }, fmtPct(p.pct)),
-          h('td', { class: 'n' }, p.cost ? '≈' + fmtUsd(p.cost) : '')));
+          h('td', { class: 'n' }, pp(p.pct)),
+          h('td', { class: 'n' }, p.over > 0.005 ? '+' + pp(p.over) : '')));
       }
     }
   }
@@ -369,12 +370,14 @@ function seg(options, value, onpick) {
   return h('div', { class: 'seg' }, options.map(([v, label]) =>
     h('button', { class: v === value ? 'on' : '', onclick: () => onpick(v) }, label)));
 }
+const pp = v => fmtPct(v, v < 1 ? 2 : 1);
 
 function analytics() {
   const u = S.usage;
+  const svcs = ((S.ov && S.ov.services) || []).map(s => s.id);
   const sec = h('section', {});
   sec.append(h('h2', {}, 'Расход', h('span', { class: 'sp' }),
-    seg([['', 'все'], ['claude', 'Claude'], ['codex', 'Codex']], S.tool, v => setFilter({ tool: v })),
+    svcs.length > 1 ? seg(svcs.map(id => [id, SVC[id] || id]), curSvc(), v => setFilter({ tool: v })) : null,
     seg([['window', 'окно'], ['24h', '24 ч'], ['7d', '7 д'], ['30d', '30 д']], S.period, v => { S.period = v; localStorage.setItem('slc.period', v); setFilter({}); })));
 
   const chips = [];
@@ -386,65 +389,52 @@ function analytics() {
   if (S.device && devById(S.device)) sec.append(devicePanel(devById(S.device)));
   if (!u) return sec;
 
-  const t = (u.totals && u.totals[0]) || {};
-  const inputAll = (t.in || 0) + (t.cr || 0) + (t.cw || 0) + (t.cw1h || 0);
-  const hit = inputAll ? (t.cr || 0) / inputAll * 100 : 0;
+  const t = (u.totals && u.totals[0]) || { pct: 0, over: 0 };
+  const untracked = ((u.by_device || []).find(r => r.key === '0') || {}).pct || 0;
+  const tok = (u.tokens && u.tokens.totals && u.tokens.totals[0]) || {};
+  const kindName = u.kind === '5h' ? '5-часового' : 'недельного';
   const kpi = (v, label, tip) => h('div', { class: 'kpi' }, h('b', {}, v), h('span', {}, label, tip ? q(tip) : null));
-  sec.append(h('div', { class: 'kpis' },
-    kpi('≈' + fmtUsd(t.cost), 'по ценам API', 'Оценка по публичным ценам API. Используется как вес, когда рост процента провайдера делится между устройствами.'),
-    kpi(fmtInt(t.n), 'запросов'),
-    kpi(fmtTok(t.in), 'input'),
-    kpi(fmtTok(t.out), 'output'),
-    kpi(fmtTok(t.cr), 'cache read'),
-    kpi(fmtTok((t.cw || 0) + (t.cw1h || 0)), 'cache write'),
-    kpi(fmtPct(hit, 0), 'попаданий в кэш', 'Доля входных токенов, прочитанных из кэша. Чем выше, тем дешевле контекст.'),
-    kpi(t.cost ? fmtPct((t.sub_cost || 0) / t.cost * 100, 0) : '—', 'на субагентов')));
+  const group = !S.user && !S.device;
+  sec.append(h('div', { class: 'kpis kpis4' },
+    kpi(pp(t.pct - (group ? untracked : 0)), `${kindName} лимита`, 'Сколько процентов доли подписки ушло за период, по данным провайдера.'),
+    kpi(t.over > 0.005 ? '+' + pp(t.over) : '—', 'сверх лимита', 'Запросы после того, как доля закончилась. Оценка по соотношению «процент к расходу» в этом окне.'),
+    group ? kpi(untracked > 0.005 ? pp(untracked) : '—', 'не отслежено', 'Рост, который не удалось связать ни с одним устройством с агентом.') : null,
+    kpi(fmtInt(tok.n), 'запросов')));
 
   sec.append(chart(u));
 
   const grid = h('div', { class: 'grid2' });
-  grid.append(aggTable('Модели', u.by_model, r => r.key || '—', r => setFilter({ model: S.model === r.key ? '' : r.key })));
-  if (!S.device) grid.append(aggTable('Устройства', u.by_device, r => { const d = devById(+r.key); return d ? d.name + ' · ' + userName(d.user_id) : '#' + r.key; },
+  if (!S.device) grid.append(pctTable('Устройства', (u.by_device || []).filter(r => r.key !== '0'),
+    r => { const d = devById(+r.key); return d ? d.name + ' · ' + userName(d.user_id) : '#' + r.key; },
     r => { const d = devById(+r.key); if (d) setFilter({ device: d.id, user: d.user_id }); }));
-  grid.append(sessionsTable(u));
+  grid.append(pctTable('Модели', (u.by_model || []).filter(r => r.key), r => r.key, r => setFilter({ model: S.model === r.key ? '' : r.key })));
+  grid.append(pctTable('Сессии', u.sessions || [], r => {
+    const d = devById(r.device_id);
+    const m = Math.round((r.last - r.first) / 60000);
+    return h('span', {}, fmtWhen(r.first), h('div', { class: 'faint', style: { fontSize: '11px' } },
+      [d && d.name, r.model, m < 60 ? m + ' мин' : (m / 60).toFixed(1) + ' ч'].filter(Boolean).join(' · ')));
+  }));
   grid.append(callsTable(u.calls || []));
-  if ((u.by_effort || []).some(r => r.key)) grid.append(aggTable('Effort', u.by_effort, r => r.key || 'не указан'));
   sec.append(grid);
+  sec.append(tokensBlock(u.tokens || {}));
   return sec;
 }
 
-function aggTable(title, rows, label, onclick) {
-  rows = rows || [];
-  const maxCost = Math.max(...rows.map(r => r.cost), 0.0001);
+function curSvc() {
+  const svcs = ((S.ov && S.ov.services) || []).map(s => s.id);
+  return svcs.includes(S.tool) ? S.tool : (svcs[0] || 'claude');
+}
+
+function pctTable(title, rows, label, onclick) {
+  const max = Math.max(...rows.map(r => r.pct + r.over), 1e-9);
   return h('div', { class: 'tbl' },
     h('h3', {}, title),
     rows.length ? h('table', {},
-      h('tr', {}, h('th', {}, ''), h('th', {}, '≈$'), h('th', {}, 'запр.'), h('th', {}, 'in'), h('th', {}, 'out'), h('th', {}, 'cache r/w')),
       rows.map(r => h('tr', { class: onclick ? 'click' : '', onclick: onclick ? () => onclick(r) : null },
-        h('td', { class: 'meter', style: { '--w': (r.cost / maxCost * 100).toFixed(1) + '%' } }, label(r)),
-        h('td', {}, fmtUsd(r.cost)), h('td', { class: 'muted' }, fmtInt(r.n)),
-        h('td', { class: 'muted' }, fmtTok(r.in)), h('td', { class: 'muted' }, fmtTok(r.out)),
-        h('td', { class: 'muted' }, fmtTok(r.cr) + ' / ' + fmtTok(r.cw + r.cw1h))))) :
+        h('td', { class: 'meter', style: { '--w': ((r.pct + r.over) / max * 100).toFixed(1) + '%' } }, label(r)),
+        h('td', {}, pp(r.pct)),
+        h('td', { class: 'faint' }, r.over > 0.005 ? '+' + pp(r.over) : '')))) :
       h('div', { class: 'empty' }, 'нет данных'));
-}
-
-function sessionsTable(u) {
-  const rows = u.sessions || [];
-  const meta = u.session_meta || {};
-  const dur = r => { const m = Math.round((r.last - r.first) / 60000); return m < 60 ? m + ' мин' : (m / 60).toFixed(1) + ' ч'; };
-  return h('div', { class: 'tbl' },
-    h('h3', {}, 'Дорогие сессии'),
-    rows.length ? h('table', {},
-      h('tr', {}, h('th', {}, ''), h('th', {}, '≈$'), h('th', {}, 'запр.'), h('th', {}, 'длит.'), h('th', {}, 'кэш')),
-      rows.map(r => {
-        const m = meta[r.key] || {};
-        const d = devById(m.device_id);
-        const inAll = r.in + r.cr + r.cw + r.cw1h;
-        return h('tr', {},
-          h('td', {}, fmtWhen(r.first), h('div', { class: 'faint', style: { fontSize: '11px' } }, [SVC[m.tool], d && d.name, m.model].filter(Boolean).join(' · '))),
-          h('td', {}, fmtUsd(r.cost)), h('td', { class: 'muted' }, fmtInt(r.n)), h('td', { class: 'muted' }, dur(r)),
-          h('td', { class: 'muted' }, inAll ? fmtPct(r.cr / inAll * 100, 0) : '—'));
-      })) : h('div', { class: 'empty' }, 'нет данных'));
 }
 
 const CAT = { shell: 'терминал', read: 'чтение файлов', edit: 'правка файлов', search: 'поиск', web: 'веб', image: 'генерация изображений',
@@ -463,21 +453,48 @@ function callsTable(calls) {
       h('div', { class: 'empty' }, 'нет данных'));
 }
 
+function tokensBlock(tk) {
+  const box = h('details', { class: 'more', open: S.tokensOpen || null, ontoggle: e => { S.tokensOpen = e.target.open; } },
+    h('summary', {}, 'токены'));
+  const t = (tk.totals && tk.totals[0]) || {};
+  const inputAll = (t.in || 0) + (t.cr || 0) + (t.cw || 0) + (t.cw1h || 0);
+  const kpi = (v, label) => h('div', { class: 'kpi' }, h('b', {}, v), h('span', {}, label));
+  box.append(h('div', { class: 'kpis' },
+    kpi(fmtTok(t.in), 'input'), kpi(fmtTok(t.out), 'output'), kpi(fmtTok(t.cr), 'cache read'),
+    kpi(fmtTok((t.cw || 0) + (t.cw1h || 0)), 'cache write'),
+    kpi(inputAll ? fmtPct((t.cr || 0) / inputAll * 100, 0) : '—', 'попаданий в кэш'),
+    kpi(t.cost ? fmtPct((t.sub_cost || 0) / t.cost * 100, 0) : '—', 'на субагентов'),
+    kpi('≈' + fmtUsd(t.cost), 'по ценам API'), kpi(fmtInt(t.n), 'запросов')));
+  const tbl = (title, rows, label) => h('div', { class: 'tbl' }, h('h3', {}, title),
+    rows && rows.length ? h('table', {},
+      h('tr', {}, h('th', {}, ''), h('th', {}, 'in'), h('th', {}, 'out'), h('th', {}, 'cache r/w'), h('th', {}, '≈$')),
+      rows.map(r => h('tr', {}, h('td', {}, label(r)), h('td', { class: 'muted' }, fmtTok(r.in)), h('td', { class: 'muted' }, fmtTok(r.out)),
+        h('td', { class: 'muted' }, fmtTok(r.cr) + ' / ' + fmtTok(r.cw + r.cw1h)), h('td', { class: 'muted' }, fmtUsd(r.cost))))) :
+      h('div', { class: 'empty' }, 'нет данных'));
+  box.append(h('div', { class: 'grid2' },
+    tbl('Модели', tk.by_model, r => r.key || '—'),
+    tbl('Устройства', tk.by_device, r => { const d = devById(+r.key); return d ? d.name : '#' + r.key; }),
+    (tk.by_effort || []).some(r => r.key) ? tbl('Effort', tk.by_effort, r => r.key || 'не указан') : null));
+  return box;
+}
+
 function chart(u) {
   const series = u.series || [];
   const box = h('div', { class: 'chart' });
   if (!series.length) { box.append(h('div', { class: 'empty' }, 'нет данных за период')); return box; }
   const byDevice = !!(S.user || S.device);
-  const keyOf = r => byDevice ? +r.key2 : ((devById(+r.key2) || {}).user_id || 0);
-  const colorOf = k => byDevice ? devColor(k) : userColor(k);
-  const nameOf = k => byDevice ? ((devById(k) || {}).name || '#' + k) : userName(k);
+  const keyOf = r => +r.key2 === 0 ? 'u0' : byDevice ? +r.key2 : ((devById(+r.key2) || {}).user_id || 0);
+  const colorOf = k => k === 'u0' ? '#34343a' : byDevice ? devColor(k) : userColor(k);
+  const nameOf = k => k === 'u0' ? 'не отслежено' : byDevice ? ((devById(k) || {}).name || '#' + k) : userName(k);
   const buckets = new Map();
   const keys = new Set();
   for (const r of series) {
     const t = +r.key, k = keyOf(r);
     keys.add(k);
     const b = buckets.get(t) || new Map();
-    b.set(k, (b.get(k) || 0) + r.cost);
+    const v = b.get(k) || { pct: 0, over: 0 };
+    v.pct += r.pct; v.over += r.over;
+    b.set(k, v);
     buckets.set(t, b);
   }
   const step = u.bucket;
@@ -485,38 +502,44 @@ function chart(u) {
   const times = [];
   for (let t = Math.min(from, Math.min(...buckets.keys())); t <= u.to; t += step) times.push(t);
   const nearest = t => { for (const k of buckets.keys()) if (Math.abs(k - t) < step / 2) return buckets.get(k); return null; };
-  const max = Math.max(...times.map(t => { const b = nearest(t); return b ? [...b.values()].reduce((a, v) => a + v, 0) : 0; }), 1e-6);
+  const sum = b => b ? [...b.values()].reduce((a, v) => a + v.pct + v.over, 0) : 0;
+  const max = Math.max(...times.map(t => sum(nearest(t))), 1e-9);
   const W = 1000, H = 150, n = times.length, bw = W / n;
   const g = [];
+  const fmtT = t => step >= 864e5 ? new Date(t).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) :
+    new Date(t).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const order = [...keys].sort((a, b) => (a === 'u0') - (b === 'u0'));
   times.forEach((t, i) => {
     const b = nearest(t);
     let y = H;
     const lines = [];
-    if (b) for (const k of keys) {
-      const v = b.get(k) || 0;
+    if (b) for (const k of order) {
+      const v = b.get(k);
       if (!v) continue;
-      const hh = v / max * (H - 8);
-      y -= hh;
-      g.push(svg('rect', { x: (i * bw + bw * 0.12).toFixed(1), y: y.toFixed(1), width: Math.max(bw * 0.76, 1).toFixed(1), height: Math.max(hh, 0.5).toFixed(1), fill: colorOf(k) }));
-      lines.push(`${nameOf(k)}: ${fmtUsd(v)}`);
+      for (const [val, over] of [[v.pct, false], [v.over, true]]) {
+        if (val <= 0) continue;
+        const hh = val / max * (H - 8);
+        y -= hh;
+        g.push(svg('rect', { x: (i * bw + bw * 0.12).toFixed(1), y: y.toFixed(1), width: Math.max(bw * 0.76, 1).toFixed(1), height: Math.max(hh, 0.5).toFixed(1),
+          fill: over ? 'url(#hatch)' : colorOf(k), stroke: over ? colorOf(k) : null, 'stroke-width': over ? 0.6 : null }));
+      }
+      lines.push(`${nameOf(k)}: ${pp(v.pct)}${v.over > 0.005 ? ' +' + pp(v.over) + ' сверх' : ''}`);
     }
-    const label = step >= 864e5 ? new Date(t).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) :
-      new Date(t).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-    const hit = svg('rect', { x: i * bw, y: 0, width: bw, height: H, fill: 'transparent', 'data-tip': label + (lines.length ? '\n' + lines.join('\n') : '\n—') });
-    g.push(hit);
+    g.push(svg('rect', { x: i * bw, y: 0, width: bw, height: H, fill: 'transparent', 'data-tip': fmtT(t) + (lines.length ? '\n' + lines.join('\n') : '\n—') }));
   });
   const axis = [];
   const every = Math.ceil(n / 8);
   times.forEach((t, i) => {
     if (i % every) return;
-    const label = step >= 864e5 ? new Date(t).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) :
-      new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+    const label = step >= 864e5 ? fmtT(t) : new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     axis.push(svg('text', { x: i * bw + 2, y: H + 14, fill: '#55555b', 'font-size': 11 }, label));
   });
   box.append(svg('svg', { viewBox: `0 0 ${W} ${H + 18}`, preserveAspectRatio: 'none', style: 'height:170px' },
+    svg('defs', {}, svg('pattern', { id: 'hatch', width: 4, height: 4, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' },
+      svg('rect', { width: 2, height: 4, fill: '#55555b' }))),
     svg('line', { x1: 0, y1: H + 0.5, x2: W, y2: H + 0.5, stroke: '#1f1f22' }), g, axis,
-    svg('text', { x: 4, y: 11, fill: '#55555b', 'font-size': 11 }, fmtUsd(max))));
-  box.append(h('div', { class: 'legend' }, [...keys].map(k => h('span', {}, h('span', { class: 'sw', style: { background: colorOf(k) } }), nameOf(k)))));
+    svg('text', { x: 4, y: 11, fill: '#55555b', 'font-size': 11 }, pp(max))));
+  box.append(h('div', { class: 'legend' }, order.map(k => h('span', {}, h('span', { class: 'sw', style: { background: colorOf(k) } }), nameOf(k)))));
   return box;
 }
 

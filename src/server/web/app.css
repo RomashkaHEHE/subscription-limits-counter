@@ -192,3 +192,11 @@ h2 .sp { flex: 1; }
   .dev { grid-template-columns: 1fr; }
   .dev .acts { justify-content: flex-start; }
 }
+
+.kpis.kpis4 { grid-template-columns: repeat(4, 1fr); }
+details.more { margin-top: 16px; }
+details.more > summary { cursor: pointer; color: var(--faint); font-size: 12px; list-style: none; margin-bottom: 10px; display: inline-block; }
+details.more > summary::before { content: '▸ '; }
+details.more[open] > summary::before { content: '▾ '; }
+details.more > summary:hover { color: var(--muted); }
+@media (max-width: 640px) { .kpis.kpis4 { grid-template-columns: repeat(2, 1fr); } }

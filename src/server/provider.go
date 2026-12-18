@@ -114,6 +114,15 @@ func (c *provClient) me(ctx context.Context) (*provMe, []byte, error) {
 }
 
 // ---- windows & attribution ----
+//
+// The provider only reports one number per window: how much of the key's
+// share is used. Every time it grows, the growth is split between the
+// requests that reached us before we asked the provider (so requests of
+// devices working at the same time are split by their estimated cost, and a
+// request that arrives late is credited to the next growth instead).
+// Once the share is exhausted the percent stops growing while requests still
+// go through; those are converted with the window's observed %/$ rate and
+// shown as "over the limit".
 
 var kinds = []struct {
 	id  string
@@ -132,28 +141,34 @@ type window struct {
 	Gen     int
 	Start   int64
 	Used    float64
+	AttPct  float64 // percent attributed to devices
+	AttCost float64 // estimated cost those devices spent for it
 }
 
-type poolEntry struct {
-	cost float64
-	last int64
+// qEntry is spending of one request waiting to be matched with a growth.
+type qEntry struct {
+	arrived int64
+	dev     int64
+	model   string
+	session string
+	cost    float64
 }
 
-// groupState is the in-memory view of one group's provider account.
 type groupState struct {
-	id       int64
-	key      string
-	client   *provClient
-	me       *provMe
-	meAt     int64
-	lastErr  string
-	prefixes map[string]string                   // service -> key prefix of the provider key
-	cur      map[string]*window                  // service/kind -> open window
-	pool     map[string]map[int64]*poolEntry     // service/kind -> device -> unattributed cost
-	cancel   context.CancelFunc
+	id      int64
+	key     string
+	client  *provClient
+	me      *provMe
+	meAt    int64
+	lastErr string
+	keys    map[string]bool       // key prefixes of this provider account
+	cur     map[string]*window    // service/kind -> open window
+	queue   map[string][]*qEntry  // service/kind -> pending spending
+	rate    map[string]float64    // service/kind -> %/$ of the previous window
+	cancel  context.CancelFunc
 }
 
-const poolTTL = 15 * time.Minute
+const queueTTL = 15 * time.Minute
 
 type tracker struct {
 	s      *Server
@@ -196,8 +211,11 @@ func (t *tracker) sync() {
 		ctx, cancel := context.WithCancel(context.Background())
 		g := &groupState{
 			id: id, key: key, client: newProvClient(t.s.cfg.ProviderURL, key),
-			prefixes: map[string]string{}, cur: map[string]*window{},
-			pool: map[string]map[int64]*poolEntry{}, cancel: cancel,
+			keys: map[string]bool{}, cur: map[string]*window{},
+			queue: map[string][]*qEntry{}, rate: map[string]float64{}, cancel: cancel,
+		}
+		if len(key) > 11 {
+			g.keys[key[:11]] = true
 		}
 		t.loadWindows(g)
 		t.groups[id] = g
@@ -206,16 +224,27 @@ func (t *tracker) sync() {
 }
 
 func (t *tracker) loadWindows(g *groupState) {
-	rows, err := t.s.db.Query(`SELECT id, service, kind, reset_at, generation, start, used FROM windows WHERE group_id=? AND end_ts IS NULL`, g.id)
-	if err != nil {
-		return
+	rows, err := t.s.db.Query(`SELECT id, service, kind, reset_at, generation, start, used, att_pct, att_cost FROM windows WHERE group_id=? AND end_ts IS NULL`, g.id)
+	if err == nil {
+		for rows.Next() {
+			var w window
+			var svc, kind string
+			rows.Scan(&w.ID, &svc, &kind, &w.ResetAt, &w.Gen, &w.Start, &w.Used, &w.AttPct, &w.AttCost)
+			g.cur[svc+"/"+kind] = &w
+		}
+		rows.Close()
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var w window
-		var svc, kind string
-		rows.Scan(&w.ID, &svc, &kind, &w.ResetAt, &w.Gen, &w.Start, &w.Used)
-		g.cur[svc+"/"+kind] = &w
+	// rate of the last closed window, for "over the limit" before this one has its own
+	rows, err = t.s.db.Query(`SELECT service, kind, att_pct/att_cost FROM windows w WHERE group_id=? AND end_ts IS NOT NULL AND att_cost>0
+		AND id=(SELECT MAX(id) FROM windows x WHERE x.group_id=w.group_id AND x.service=w.service AND x.kind=w.kind AND x.end_ts IS NOT NULL AND x.att_cost>0)`, g.id)
+	if err == nil {
+		for rows.Next() {
+			var svc, kind string
+			var r float64
+			rows.Scan(&svc, &kind, &r)
+			g.rate[svc+"/"+kind] = r
+		}
+		rows.Close()
 	}
 }
 
@@ -258,6 +287,8 @@ func parseTime(s *string) int64 {
 }
 
 func (t *tracker) pollOnce(ctx context.Context, g *groupState) {
+	// Everything that reached us before this moment is already counted by the provider.
+	cutoff := now()
 	m, raw, err := g.client.me(ctx)
 	if ctx.Err() != nil {
 		return
@@ -275,31 +306,38 @@ func (t *tracker) pollOnce(ctx context.Context, g *groupState) {
 	g.me, g.meAt = m, now()
 	t.s.db.Exec(`INSERT INTO snapshots(group_id, ts, json) VALUES(?,?,?) ON CONFLICT(group_id) DO UPDATE SET ts=excluded.ts, json=excluded.json`, g.id, g.meAt, string(raw))
 
+	// Agents may be configured with the account key or a per-service key.
+	if m.Account.KeyPrefix != "" {
+		g.keys[m.Account.KeyPrefix] = true
+	}
 	changed := false
-	ts := now()
 	for _, svc := range services {
 		s, ok := m.Services[svc]
 		if !ok || !s.Linked {
 			continue
 		}
-		g.prefixes[svc] = s.View.KeyPrefix
+		if s.View.KeyPrefix != "" {
+			g.keys[s.View.KeyPrefix] = true
+		}
 		for _, k := range kinds {
 			pw := k.get(&s.View)
 			if !pw.Available {
 				continue
 			}
-			if t.updateWindow(g, svc, k.id, k.dur, pw, ts) {
+			if t.updateWindow(g, svc, k.id, k.dur, pw, g.meAt, cutoff) {
 				changed = true
 			}
 		}
 	}
-	// Drop stale pool entries: cost the provider never reflected within poolTTL.
-	for _, p := range g.pool {
-		for dev, e := range p {
-			if ts-e.last > poolTTL.Milliseconds() {
-				delete(p, dev)
+	// Spending the provider never reflected within queueTTL is dropped.
+	for key, q := range g.queue {
+		keep := q[:0]
+		for _, e := range q {
+			if g.meAt-e.arrived < queueTTL.Milliseconds() {
+				keep = append(keep, e)
 			}
 		}
+		g.queue[key] = keep
 	}
 	if changed {
 		t.s.hub.notify(g.id)
@@ -307,7 +345,7 @@ func (t *tracker) pollOnce(ctx context.Context, g *groupState) {
 }
 
 // updateWindow tracks one service/kind window. Returns true if something changed.
-func (t *tracker) updateWindow(g *groupState, svc, kind string, dur time.Duration, pw provWindow, ts int64) bool {
+func (t *tracker) updateWindow(g *groupState, svc, kind string, dur time.Duration, pw provWindow, ts, cutoff int64) bool {
 	key := svc + "/" + kind
 	used := pw.UsedOfLimit
 	resetAt := parseTime(pw.ResetAt)
@@ -359,6 +397,9 @@ func (t *tracker) updateWindow(g *groupState, svc, kind string, dur time.Duratio
 		if reason == "planned" && cur.ResetAt > 0 && cur.ResetAt <= ts {
 			start = cur.ResetAt
 		}
+		if cur.AttCost > 0 {
+			g.rate[key] = cur.AttPct / cur.AttCost
+		}
 		db.Exec(`UPDATE windows SET end_ts=?, reason=CASE WHEN reason='' THEN ? ELSE reason END WHERE id=?`, ts, reason, cur.ID)
 		log.Printf("group %d %s: window reset (%s), used %.2f -> %.2f", g.id, key, reason, cur.Used, used)
 		cur = open(start, 0, reason)
@@ -372,8 +413,11 @@ func (t *tracker) updateWindow(g *groupState, svc, kind string, dur time.Duratio
 	}
 
 	delta := used - prevUsed
-	if delta > 1e-6 {
-		t.attribute(g, key, cur.ID, delta)
+	switch {
+	case delta > 1e-9:
+		t.attribute(g, key, cur, delta, cutoff, false)
+	case used >= 99.95:
+		t.attribute(g, key, cur, 0, cutoff, true)
 	}
 	if used != cur.Used || reason != "" {
 		cur.Used = used
@@ -388,29 +432,69 @@ func (t *tracker) history(gid int64, svc, kind string, ts int64, used float64) {
 	t.s.db.Exec(`INSERT INTO used_history(group_id, service, kind, ts, used) VALUES(?,?,?,?,?)`, gid, svc, kind, ts, used)
 }
 
-// attribute splits a growth of the provider's used percent between the
-// devices that spent tokens since the previous growth, by estimated cost.
-func (t *tracker) attribute(g *groupState, key string, windowID int64, delta float64) {
-	p := g.pool[key]
+// attribute matches a growth of the provider's percent (or, with over=true,
+// spending past the exhausted share) with the requests that arrived before cutoff.
+func (t *tracker) attribute(g *groupState, key string, w *window, delta float64, cutoff int64, over bool) {
+	q := g.queue[key]
+	var taken, rest []*qEntry
 	var total float64
-	for _, e := range p {
-		total += e.cost
+	for _, e := range q {
+		if e.arrived <= cutoff {
+			taken = append(taken, e)
+			total += e.cost
+		} else {
+			rest = append(rest, e)
+		}
 	}
-	add := func(dev int64, pct float64) {
-		t.s.db.Exec(`INSERT INTO attrib(window_id, device_id, pct) VALUES(?,?,?) ON CONFLICT(window_id, device_id) DO UPDATE SET pct=pct+excluded.pct`, windowID, dev, pct)
-	}
-	if total <= 0 {
-		add(0, delta)
+	g.queue[key] = rest
+	db := t.s.db
+	ts := now()
+	if over {
+		if total <= 0 {
+			return
+		}
+		rate := g.rate[key]
+		if w.AttCost > 0 {
+			rate = w.AttPct / w.AttCost
+		}
+		delta = total * rate // 0 if no rate is known yet: the cost is still logged
+	} else if total <= 0 {
+		db.Exec(`INSERT INTO attrib(window_id, device_id, pct) VALUES(?,0,?) ON CONFLICT(window_id, device_id) DO UPDATE SET pct=pct+excluded.pct`, w.ID, delta)
+		db.Exec(`INSERT INTO attrib_log(window_id, ts, device_id, model, session, pct, cost, over) VALUES(?,?,0,'','',?,0,0)`, w.ID, ts, delta)
 		return
 	}
-	for dev, e := range p {
-		add(dev, delta*e.cost/total)
+	// one row per device/model/session
+	type k3 struct {
+		dev            int64
+		model, session string
 	}
-	delete(g.pool, key)
+	agg := map[k3]float64{}
+	perDev := map[int64]float64{}
+	for _, e := range taken {
+		agg[k3{e.dev, e.model, e.session}] += e.cost
+		perDev[e.dev] += e.cost
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return
+	}
+	for k, c := range agg {
+		tx.Exec(`INSERT INTO attrib_log(window_id, ts, device_id, model, session, pct, cost, over) VALUES(?,?,?,?,?,?,?,?)`,
+			w.ID, ts, k.dev, k.model, k.session, delta*c/total, c, b2i(over))
+	}
+	if !over {
+		for dev, c := range perDev {
+			tx.Exec(`INSERT INTO attrib(window_id, device_id, pct) VALUES(?,?,?) ON CONFLICT(window_id, device_id) DO UPDATE SET pct=pct+excluded.pct`, w.ID, dev, delta*c/total)
+		}
+		w.AttPct += delta
+		w.AttCost += total
+		tx.Exec(`UPDATE windows SET att_pct=?, att_cost=? WHERE id=?`, w.AttPct, w.AttCost, w.ID)
+	}
+	tx.Commit()
 }
 
-// addCost records live spending of a device for later attribution.
-func (t *tracker) addCost(gid, dev int64, svc, kp string, cost float64) {
+// addCost queues live spending of a device for attribution.
+func (t *tracker) addCost(gid, dev int64, svc, kp, model, session string, cost float64) {
 	if cost <= 0 {
 		return
 	}
@@ -420,40 +504,25 @@ func (t *tracker) addCost(gid, dev int64, svc, kp string, cost float64) {
 	if g == nil {
 		return
 	}
-	// A different provider key (someone else's account) must not eat our share.
-	if want := g.prefixes[svc]; want != "" && kp != "" && kp != want {
+	// A key of another provider account must not eat this group's share.
+	if kp != "" && len(g.keys) > 0 && !g.keys[kp] {
 		return
 	}
 	ts := now()
 	for _, k := range kinds {
 		key := svc + "/" + k.id
-		p := g.pool[key]
-		if p == nil {
-			p = map[int64]*poolEntry{}
-			g.pool[key] = p
-		}
-		e := p[dev]
-		if e == nil {
-			e = &poolEntry{}
-			p[dev] = e
-		}
-		e.cost += cost
-		e.last = ts
+		g.queue[key] = append(g.queue[key], &qEntry{arrived: ts, dev: dev, model: model, session: session, cost: cost})
 	}
 }
 
-func (t *tracker) snapshot(gid int64) (*provMe, int64, string, map[string]string) {
+func (t *tracker) snapshot(gid int64) (*provMe, int64, string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	g := t.groups[gid]
 	if g == nil {
-		return nil, 0, "", nil
+		return nil, 0, ""
 	}
-	pf := map[string]string{}
-	for k, v := range g.prefixes {
-		pf[k] = v
-	}
-	return g.me, g.meAt, g.lastErr, pf
+	return g.me, g.meAt, g.lastErr
 }
 
 func abs64(x int64) int64 {

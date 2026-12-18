@@ -106,6 +106,7 @@ type part struct {
 	Cost     float64 `json:"cost"`
 	Tokens   int64   `json:"tokens"`
 	Requests int64   `json:"requests"`
+	Over     float64 `json:"over"`
 }
 
 type windowOut struct {
@@ -117,6 +118,7 @@ type windowOut struct {
 	Parts     []part  `json:"parts"`
 	Untracked float64 `json:"untracked"` // grew while no device spent tokens
 	Before    float64 `json:"before"`    // spent before monitoring started
+	Over      float64 `json:"over"`      // estimated spending past the exhausted share
 	LimitPct  float64 `json:"limit_pct"` // the key's share of the whole subscription
 	SharedRemaining *float64 `json:"shared_remaining,omitempty"`
 	History   [][2]float64 `json:"history"`
@@ -147,7 +149,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	var gname string
 	s.db.QueryRow(`SELECT name FROM groups WHERE id=?`, gid).Scan(&gname)
 	users, devs := s.groupMembers(gid)
-	me, meAt, perr, _ := s.tracker.snapshot(gid)
+	me, meAt, perr := s.tracker.snapshot(gid)
 
 	out := map[string]any{
 		"group":          map[string]any{"id": gid, "name": gname},
@@ -208,6 +210,18 @@ func (s *Server) fillWindow(gid int64, svc, kind string, wo *windowOut, devs map
 		default:
 			parts[dev] = &part{DeviceID: dev, Pct: pct}
 		}
+	}
+	rows.Close()
+	rows, _ = s.db.Query(`SELECT device_id, SUM(pct) FROM attrib_log WHERE window_id=? AND over=1 GROUP BY device_id`, wid)
+	for rows.Next() {
+		var dev int64
+		var pct float64
+		rows.Scan(&dev, &pct)
+		wo.Over += pct
+		if parts[dev] == nil {
+			parts[dev] = &part{DeviceID: dev}
+		}
+		parts[dev].Over = pct
 	}
 	rows.Close()
 	ids := deviceIDs(devs)
@@ -325,6 +339,18 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		from = to - 7*86400_000
 	}
 	tz, _ := strconv.ParseInt(q.Get("tz"), 10, 64) // minutes east of UTC
+	svc := q.Get("service")
+	if svc != "codex" {
+		svc = "claude"
+	}
+	// Percents of different windows don't add up: use the weekly one if the
+	// service has it, else the 5-hour one.
+	kind := "7d"
+	if me, _, _ := s.tracker.snapshot(gid); me != nil {
+		if sv, ok := me.Services[svc]; ok && !sv.View.SevenDay.Available && sv.View.FiveHour.Available {
+			kind = "5h"
+		}
+	}
 
 	_, devs := s.groupMembers(gid)
 	sel := map[int64]*devInfo{}
@@ -337,27 +363,56 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	ids := deviceIDs(sel)
 	if ids == "" {
-		ids = "-1"
+		ids = "-2"
 	}
-	where := `device_id IN (` + ids + `) AND ts>=? AND ts<?`
-	args := []any{from, to}
-	if t := q.Get("tool"); t == "claude" || t == "codex" {
-		where += ` AND tool=?`
-		args = append(args, t)
+	if uf == 0 && df == 0 {
+		ids += ",0" // the untracked part belongs to the whole group
 	}
-	if m := q.Get("model"); m != "" {
-		where += ` AND model=?`
-		args = append(args, m)
-	}
+	model := q.Get("model")
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	query := func(groupBy string, keys int, tail string) []agg {
-		rows, err := s.db.QueryContext(ctx, `SELECT `+groupBy+`, `+aggCols+` FROM events WHERE `+where+` GROUP BY `+groupBy+` `+tail, args...)
+
+	// ---- percents ----
+	pw := `l.device_id IN (` + ids + `) AND l.ts>=? AND l.ts<? AND w.group_id=? AND w.service=? AND w.kind=?`
+	pargs := []any{from, to, gid, svc, kind}
+	if model != "" {
+		pw += ` AND l.model=?`
+		pargs = append(pargs, model)
+	}
+	type pctRow struct {
+		Key    string  `json:"key"`
+		Key2   string  `json:"key2,omitempty"`
+		Pct    float64 `json:"pct"`
+		Over   float64 `json:"over"`
+		Cost   float64 `json:"cost"`
+		First  int64   `json:"first,omitempty"`
+		Last   int64   `json:"last,omitempty"`
+		Device int64   `json:"device_id,omitempty"`
+		Model  string  `json:"model,omitempty"`
+	}
+	pq := func(groupBy string, keys int, tail string) []pctRow {
+		cols := `SUM(CASE WHEN l.over=0 THEN l.pct ELSE 0 END) AS p_, SUM(CASE WHEN l.over=1 THEN l.pct ELSE 0 END) AS o_, SUM(l.cost), MIN(l.ts), MAX(l.ts), MAX(l.device_id), MAX(l.model)`
+		rows, err := s.db.QueryContext(ctx, `SELECT `+groupBy+`, `+cols+` FROM attrib_log l JOIN windows w ON w.id=l.window_id WHERE `+pw+` GROUP BY `+groupBy+` `+tail, pargs...)
+		out := []pctRow{}
 		if err != nil {
-			return []agg{}
+			return out
 		}
-		return scanAgg(rows, keys)
+		defer rows.Close()
+		for rows.Next() {
+			var p pctRow
+			var k1, k2 sql.NullString
+			dst := []any{&k1}
+			if keys == 2 {
+				dst = append(dst, &k2)
+			}
+			dst = append(dst, &p.Pct, &p.Over, &p.Cost, &p.First, &p.Last, &p.Device, &p.Model)
+			if rows.Scan(dst...) == nil {
+				p.Key, p.Key2 = k1.String, k2.String
+				out = append(out, p)
+			}
+		}
+		return out
 	}
 
 	span := to - from
@@ -369,68 +424,53 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		bucket = 10 * 60_000
 	}
 	off := tz * 60_000
-	bexpr := fmt.Sprintf(`(((ts+%d)/%d)*%d-%d)`, off, bucket, bucket, off)
+	bexpr := fmt.Sprintf(`(((l.ts+%d)/%d)*%d-%d)`, off, bucket, bucket, off)
 
-	totals := query(`'all'`, 1, ``)
 	out := map[string]any{
-		"from": from, "to": to, "bucket": bucket,
-		"totals":    totals,
-		"by_device": query(`device_id`, 1, `ORDER BY 9 DESC`),
-		"by_model":  query(`model`, 1, `ORDER BY 9 DESC`),
-		"by_tool":   query(`tool`, 1, `ORDER BY 9 DESC`),
-		"by_effort": query(`effort`, 1, `ORDER BY 9 DESC`),
-		"series":    query(bexpr+`, device_id`, 2, `ORDER BY 1`),
-		"sessions":  query(`session`, 1, `ORDER BY 9 DESC LIMIT 20`),
+		"from": from, "to": to, "bucket": bucket, "service": svc, "kind": kind,
+		"totals":    pq(`'all'`, 1, ``),
+		"by_device": pq(`l.device_id`, 1, `ORDER BY p_+o_ DESC`),
+		"by_model":  pq(`l.model`, 1, `ORDER BY p_+o_ DESC`),
+		"sessions":  pq(`l.session`, 1, `HAVING l.session<>'' ORDER BY p_+o_ DESC LIMIT 20`),
+		"series":    pq(bexpr+`, l.device_id`, 2, `ORDER BY 1`),
 	}
-	// session -> device / tool, for the sessions table
-	type sessMeta struct {
-		Device int64  `json:"device_id"`
-		Tool   string `json:"tool"`
-		Model  string `json:"model"`
-	}
-	smeta := map[string]sessMeta{}
-	if ss, _ := out["sessions"].([]agg); len(ss) > 0 {
-		var keys []string
-		for _, a := range ss {
-			keys = append(keys, "'"+strings.ReplaceAll(a.Key, "'", "''")+"'")
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT session, device_id, tool, model FROM events WHERE `+where+` AND session IN (`+strings.Join(keys, ",")+`) GROUP BY session`, args...)
-		if err == nil {
-			for rows.Next() {
-				var k string
-				var m sessMeta
-				rows.Scan(&k, &m.Device, &m.Tool, &m.Model)
-				smeta[k] = m
-			}
-			rows.Close()
-		}
-	}
-	out["session_meta"] = smeta
 
-	// tool calls (no model column there)
-	cwhere := `device_id IN (` + ids + `) AND ts>=? AND ts<?`
-	cargs := []any{from, to}
-	if t := q.Get("tool"); t == "claude" || t == "codex" {
-		cwhere += ` AND tool=?`
-		cargs = append(cargs, t)
+	// ---- tokens (secondary) ----
+	eids := strings.TrimSuffix(ids, ",0")
+	where := `device_id IN (` + eids + `) AND ts>=? AND ts<? AND tool=?`
+	args := []any{from, to, svc}
+	if model != "" {
+		where += ` AND model=?`
+		args = append(args, model)
 	}
+	query := func(groupBy string, tail string) []agg {
+		rows, err := s.db.QueryContext(ctx, `SELECT `+groupBy+`, `+aggCols+` FROM events WHERE `+where+` GROUP BY `+groupBy+` `+tail, args...)
+		if err != nil {
+			return []agg{}
+		}
+		return scanAgg(rows, 1)
+	}
+	out["tokens"] = map[string]any{
+		"totals":   query(`'all'`, ``),
+		"by_model": query(`model`, `ORDER BY 9 DESC`),
+		"by_device": query(`device_id`, `ORDER BY 9 DESC`),
+		"by_effort": query(`effort`, `ORDER BY 9 DESC`),
+	}
+
+	// tool calls
 	type callAgg struct {
 		Name  string `json:"name"`
-		Tool  string `json:"tool"`
 		Count int64  `json:"n"`
 	}
-	var calls []callAgg
-	rows, err := s.db.QueryContext(ctx, `SELECT name, tool, COUNT(*) FROM calls WHERE `+cwhere+` GROUP BY name, tool ORDER BY 3 DESC LIMIT 40`, cargs...)
+	calls := []callAgg{}
+	rows, err := s.db.QueryContext(ctx, `SELECT name, COUNT(*) FROM calls WHERE device_id IN (`+eids+`) AND ts>=? AND ts<? AND tool=? GROUP BY name ORDER BY 2 DESC`, from, to, svc)
 	if err == nil {
 		for rows.Next() {
 			var c callAgg
-			rows.Scan(&c.Name, &c.Tool, &c.Count)
+			rows.Scan(&c.Name, &c.Count)
 			calls = append(calls, c)
 		}
 		rows.Close()
-	}
-	if calls == nil {
-		calls = []callAgg{}
 	}
 	out["calls"] = calls
 	writeJSON(w, 200, out)
@@ -594,7 +634,7 @@ func (s *Server) handleAdminGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 	for i := range out {
-		_, _, out[i].Error, _ = s.tracker.snapshot(out[i].ID)
+		_, _, out[i].Error = s.tracker.snapshot(out[i].ID)
 		rows, _ := s.db.Query(`SELECT u.id, u.name, (SELECT COUNT(*) FROM devices d WHERE d.user_id=u.id AND d.revoked=0) FROM users u WHERE group_id=? ORDER BY id`, out[i].ID)
 		for rows.Next() {
 			var u uo
@@ -755,7 +795,7 @@ func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
 
 // statusLines are shown in the tray menu of every agent of the group.
 func (s *Server) statusLines(gid int64) []proto.StatusLine {
-	me, _, _, _ := s.tracker.snapshot(gid)
+	me, _, _ := s.tracker.snapshot(gid)
 	if me == nil {
 		return nil
 	}

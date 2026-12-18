@@ -308,8 +308,8 @@ func (s *Server) ingest(dev, gid int64, events []proto.Event, calls []proto.Tool
 	}
 	defer tx.Rollback()
 	type liveCost struct {
-		tool, kp string
-		cost     float64
+		tool, kp, model, session string
+		cost                     float64
 	}
 	var live []liveCost
 	for i := range events {
@@ -348,8 +348,8 @@ func (s *Server) ingest(dev, gid int64, events []proto.Event, calls []proto.Tool
 			return err
 		}
 		// Only fresh spending can explain a fresh growth of the provider's percent.
-		if !e.Backfill && cost > oldCost && now()-e.TS < int64(poolTTL/time.Millisecond) {
-			live = append(live, liveCost{e.Tool, e.KeyPrefix, cost - oldCost})
+		if !e.Backfill && cost > oldCost && now()-e.TS < queueTTL.Milliseconds() {
+			live = append(live, liveCost{e.Tool, e.KeyPrefix, e.Model, hashSession(s.sessKey, e.Session), cost - oldCost})
 		}
 	}
 	for _, c := range calls {
@@ -365,7 +365,7 @@ func (s *Server) ingest(dev, gid int64, events []proto.Event, calls []proto.Tool
 		return err
 	}
 	for _, l := range live {
-		s.tracker.addCost(gid, dev, l.tool, l.kp, l.cost)
+		s.tracker.addCost(gid, dev, l.tool, l.kp, l.model, l.session, l.cost)
 	}
 	return nil
 }
