@@ -257,10 +257,17 @@ func (r *releases) handleHook(w http.ResponseWriter, req *http.Request) {
 		writeErr(w, 403, "forbidden")
 		return
 	}
-	select {
-	case r.trigger <- struct{}{}:
-	default:
-	}
+	// GitHub's "latest release" API lags a little behind the release itself:
+	// keep asking for a couple of minutes until the version changes.
+	go func(before string) {
+		for i := 0; i < 12 && r.currentVersion() == before; i++ {
+			select {
+			case r.trigger <- struct{}{}:
+			default:
+			}
+			time.Sleep(10 * time.Second)
+		}
+	}(r.currentVersion())
 	writeJSON(w, 202, map[string]bool{"ok": true})
 }
 
