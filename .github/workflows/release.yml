@@ -1,0 +1,53 @@
+# Tag vX.Y.Z -> agent binaries for every platform -> GitHub release ->
+# the monitoring server picks it up and pushes the update to all agents.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            cgo: "0"
+            targets: windows/amd64 windows/arm64 linux/amd64 linux/arm64
+          - runner: macos-latest   # tray icon on macOS needs cgo (Cocoa)
+            cgo: "1"
+            targets: darwin/arm64 darwin/amd64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+      - run: go vet ./...
+      - run: CGO_ENABLED=${{ matrix.cgo }} sh scripts/build-agents.sh "$GITHUB_REF_NAME" out ${{ matrix.targets }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agents-${{ matrix.runner }}
+          path: src/out/slc-agent_*
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum slc-agent_* > checksums.txt && cat checksums.txt
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Agent $GITHUB_REF_NAME"
+      - name: Notify the monitoring server
+        env:
+          HOOK: ${{ secrets.SLC_HOOK_URL }}
+          TOKEN: ${{ secrets.SLC_RELEASE_TOKEN }}
+        if: ${{ env.HOOK != '' }}
+        run: curl -fsS -X POST -H "Authorization: Bearer $TOKEN" "$HOOK"

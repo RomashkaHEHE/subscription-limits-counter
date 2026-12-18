@@ -1,0 +1,8 @@
+api.txt
+src/devdata/
+src/dist/
+*.exe
+.claude/settings.local.json
+keys.local.txt
+.claude/
+src/out/

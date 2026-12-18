@@ -1,0 +1,20 @@
+[Unit]
+Description=slc monitoring server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=slc
+Group=slc
+EnvironmentFile=/etc/slc/server.env
+ExecStart=/opt/slc/slc-server
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/slc
+
+[Install]
+WantedBy=multi-user.target
