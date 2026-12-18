@@ -36,6 +36,9 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    env:
+      HOOK: ${{ secrets.SLC_HOOK_URL }}
+      TOKEN: ${{ secrets.SLC_RELEASE_TOKEN }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -46,8 +49,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Agent $GITHUB_REF_NAME"
       - name: Notify the monitoring server
-        env:
-          HOOK: ${{ secrets.SLC_HOOK_URL }}
-          TOKEN: ${{ secrets.SLC_RELEASE_TOKEN }}
-        if: ${{ env.HOOK != '' }}
+        if: env.HOOK != ''
         run: curl -fsS -X POST -H "Authorization: Bearer $TOKEN" "$HOOK"
