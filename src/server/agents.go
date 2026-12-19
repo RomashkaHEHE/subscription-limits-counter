@@ -168,18 +168,26 @@ func (a *agentRegistry) pushConfig(dev int64) {
 func (a *agentRegistry) statusLoop() {
 	ch := a.s.hub.subscribe()
 	for gid := range ch {
-		lines := a.s.statusLines(gid)
 		a.mu.Lock()
+		var group []*agentConn
 		for _, c := range a.conns {
-			if c.gid == gid && !reflect.DeepEqual(c.status, lines) {
+			if c.gid == gid {
+				group = append(group, c)
+			}
+		}
+		a.mu.Unlock()
+		for _, c := range group {
+			lines := a.s.statusLinesFor(gid, c.dev)
+			a.mu.Lock()
+			if !reflect.DeepEqual(c.status, lines) {
 				c.status = lines
 				select {
 				case c.send <- proto.ServerMsg{Type: "status", Status: lines}:
 				default:
 				}
 			}
+			a.mu.Unlock()
 		}
-		a.mu.Unlock()
 	}
 }
 
@@ -279,7 +287,7 @@ func (a *agentRegistry) handleWS(w http.ResponseWriter, r *http.Request) {
 	if cfg := a.configFor(dev); cfg != nil {
 		c.send <- proto.ServerMsg{Type: "config", Config: cfg}
 	}
-	if st := a.s.statusLines(gid); st != nil {
+	if st := a.s.statusLinesFor(gid, dev); st != nil {
 		c.status = st
 		c.send <- proto.ServerMsg{Type: "status", Status: st}
 	}

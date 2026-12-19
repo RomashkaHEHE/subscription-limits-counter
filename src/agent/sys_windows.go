@@ -51,8 +51,8 @@ func removeAutostart() {
 }
 
 const (
-	detachedProcess       = 0x00000008
-	createNewProcessGroup = 0x00000200
+	detachedProcess        = 0x00000008
+	createNewProcessGroup  = 0x00000200
 	createBreakawayFromJob = 0x01000000
 )
 

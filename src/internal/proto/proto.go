@@ -25,9 +25,9 @@ type Event struct {
 	WebSearch int64  `json:"ws,omitempty"`  // server-side web searches
 	Subagent  bool   `json:"sub,omitempty"` // produced by a subagent / sidechain
 	Effort    string `json:"effort,omitempty"`
-	Host      string `json:"host"`          // provider host the request went to
-	KeyPrefix string `json:"kp,omitempty"`  // first 11 chars of the provider key, e.g. ck-0123abcd
-	Backfill  bool   `json:"bf,omitempty"`  // read from history at install time, not live
+	Host      string `json:"host"`         // provider host the request went to
+	KeyPrefix string `json:"kp,omitempty"` // first 11 chars of the provider key, e.g. ck-0123abcd
+	Backfill  bool   `json:"bf,omitempty"` // read from history at install time, not live
 }
 
 // ToolCall is one tool invocation by the model: only its category.
@@ -114,6 +114,9 @@ type StatusLine struct {
 	Kind    string  `json:"kind"`    // 5h | 7d
 	Left    float64 `json:"left"`    // percent of the key's share left
 	ResetAt int64   `json:"reset_at"`
+	Plan    string  `json:"plan,omitempty"`
+	Device  float64 `json:"device"`         // percent spent by the receiving device in this window
+	Over    float64 `json:"over,omitempty"` // its estimated spending past the exhausted share
 }
 
 // EnrollRequest is POSTed by `slc-agent setup` with the one-time code.
@@ -129,11 +132,11 @@ type EnrollRequest struct {
 
 // EnrollResponse returns the device credentials.
 type EnrollResponse struct {
-	DeviceID int64  `json:"device_id"`
-	Token    string `json:"token"`
-	Reused   bool   `json:"reused"` // this computer was already registered: same device, new token
-	User     string `json:"user"`
-	Group    string `json:"group"`
+	DeviceID      int64    `json:"device_id"`
+	Token         string   `json:"token"`
+	Reused        bool     `json:"reused"` // this computer was already registered: same device, new token
+	User          string   `json:"user"`
+	Group         string   `json:"group"`
 	ProviderHosts []string `json:"provider_hosts"`
 	DashboardURL  string   `json:"dashboard_url"`
 }

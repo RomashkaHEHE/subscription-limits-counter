@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+/*FONTS*/
+:root {
+  --bg: #0a0a0b; --panel: #101012; --line: #1f1f22; --line2: #2a2a2e;
+  --text: #e7e7e9; --muted: #8b8b91; --faint: #55555b; --ghost: #38383d;
+  --bad: #c98a80; --ok: #8fb39a;
+  color-scheme: dark;
+  font: 13px/1.45 "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); overflow: hidden; user-select: none; -webkit-user-select: none; cursor: default; }
+#root { border: 1px solid var(--line2); }
+.num { font-family: "IBM Plex Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+.hd { display: flex; align-items: center; gap: 8px; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+.hd .name { font-weight: 500; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hd .st { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+.dot { width: 6px; height: 6px; background: var(--faint); display: inline-block; }
+.dot.on { background: var(--ok); }
+.dot.off { background: var(--bad); }
+.svc { padding: 12px 14px 4px; border-bottom: 1px solid var(--line); }
+.svc h2 { margin: 0 0 8px; font-size: 11px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); display: flex; }
+.svc h2 span { flex: 1; }
+.svc h2 em { font-style: normal; letter-spacing: .02em; text-transform: none; color: var(--faint); font-weight: 400; }
+.w { margin-bottom: 10px; }
+.w .top { display: flex; align-items: baseline; gap: 6px; }
+.w .big { font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+.w .big.zero { color: var(--bad); }
+.w .lbl { color: var(--muted); flex: 1; }
+.w .kind { color: var(--faint); font-size: 12px; }
+.bar { display: flex; height: 6px; background: #18181b; margin: 5px 0 5px; }
+.bar i { display: block; height: 100%; }
+.bar i.others { background: #34343a; }
+.bar i.me { background: #c9c9cd; }
+.w .sub { display: flex; font-size: 12px; color: var(--faint); }
+.w .sub span:first-child { flex: 1; }
+.w .sub b { font-weight: 400; color: var(--muted); }
+.empty { padding: 18px 14px; color: var(--faint); border-bottom: 1px solid var(--line); }
+.ft { display: flex; gap: 8px; padding: 10px 14px; }
+button { font: inherit; color: var(--text); background: #141416; border: 1px solid var(--line2); border-radius: 0; padding: 5px 12px; cursor: pointer; }
+button:hover { background: #1b1b1e; border-color: var(--ghost); }
+button.ghost { background: none; border-color: transparent; color: var(--muted); padding: 5px 6px; }
+button.ghost:hover { color: var(--text); }
+button:focus { outline: none; }
+.sp { flex: 1; }
+</style>
+</head>
+<body>
+<div id="root">
+  <div class="hd"><span class="name" id="name"></span><span class="st"><i class="dot" id="dot"></i><span id="state"></span></span></div>
+  <div id="body"></div>
+  <div class="ft">
+    <button id="open">Открыть панель</button>
+    <span class="sp"></span>
+    <button class="ghost" id="quit">Выйти</button>
+  </div>
+</div>
+<script>
+function send(s) {
+  if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(s);
+  else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.slc) window.webkit.messageHandlers.slc.postMessage(s);
+}
+const SVC = { claude: 'Claude', codex: 'Codex' };
+const KIND = { '5h': '5 ч', '7d': '7 дн' };
+let S = null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const pct = v => (v >= 10 || v === 0 ? Math.round(v) : v.toFixed(1).replace('.', ',')) + '%';
+function until(ts) {
+  let m = Math.max(0, Math.round((ts - Date.now()) / 60000));
+  if (m < 1) return 'меньше минуты';
+  const d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60); m %= 60;
+  if (d) return d + ' дн ' + (h ? h + ' ч' : '');
+  if (h) return h + ' ч ' + (m ? m + ' мин' : '');
+  return m + ' мин';
+}
+function draw() {
+  if (!S) return;
+  $('name').textContent = S.name || 'устройство';
+  const dot = $('dot');
+  dot.className = 'dot ' + (!S.online ? 'off' : S.paused ? '' : 'on');
+  $('state').textContent = !S.online ? 'нет связи' : S.paused ? 'пауза' : 'в сети';
+  const by = {};
+  for (const l of S.lines || []) (by[l.service] = by[l.service] || []).push(l);
+  let h = '';
+  for (const svc of Object.keys(by)) {
+    const ls = by[svc];
+    h += '<div class="svc"><h2><span>' + esc(SVC[svc] || svc) + '</span>' + (ls[0].plan ? '<em>' + esc(ls[0].plan) + '</em>' : '') + '</h2>';
+    for (const l of ls) {
+      const left = Math.max(0, Math.min(100, l.left));
+      const me = Math.max(0, Math.min(100 - left, l.device || 0));
+      const others = Math.max(0, 100 - left - me);
+      let mine = 'это устройство <b class="num">' + pct(l.device || 0) + '</b>';
+      if (l.over > 0.05) mine += ' <b class="num" title="сверх лимита">&nbsp;+' + pct(l.over) + '</b>';
+      h += '<div class="w"><div class="top"><span class="big num' + (left <= 0 ? ' zero' : '') + '">' + pct(left) + '</span>' +
+        '<span class="lbl">осталось</span><span class="kind">' + (KIND[l.kind] || esc(l.kind)) + '</span></div>' +
+        '<div class="bar"><i class="others" style="width:' + others + '%"></i><i class="me" style="width:' + me + '%"></i></div>' +
+        '<div class="sub"><span>' + (l.reset_at ? 'сброс через ' + until(l.reset_at) : '') + '</span><span>' + mine + '</span></div></div>';
+    }
+    h += '</div>';
+  }
+  if (!h) h = '<div class="empty">' + (S.online ? 'Нет данных о лимитах' : 'Сервер недоступен') + '</div>';
+  $('body').innerHTML = h;
+  const H = Math.ceil($('root').getBoundingClientRect().height);
+  if (H !== window._h) { window._h = H; send('h:' + H); }
+}
+function render(s) { S = s; draw(); }
+setInterval(draw, 30000);
+$('open').onclick = () => send('open');
+$('quit').onclick = () => send('quit');
+document.addEventListener('keydown', e => { if (e.key === 'Escape') send('hide'); });
+document.addEventListener('contextmenu', e => e.preventDefault());
+send('ready');
+</script>
+</body>
+</html>

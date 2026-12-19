@@ -17,13 +17,13 @@ import (
 // ---- provider API (ai.fffq.uk /api/me) ----
 
 type provWindow struct {
-	Available       bool     `json:"available"`
-	LimitPercent    float64  `json:"limit_percent"`
-	UsedPercent     float64  `json:"used_percent"`
-	UsedOfLimit     float64  `json:"used_of_limit_percent"`
-	ResetAt         *string  `json:"reset_at"`
-	Generation      int      `json:"confirmed_reset_generation"`
-	RemainingPct    float64  `json:"remaining_percent"`
+	Available    bool    `json:"available"`
+	LimitPercent float64 `json:"limit_percent"`
+	UsedPercent  float64 `json:"used_percent"`
+	UsedOfLimit  float64 `json:"used_of_limit_percent"`
+	ResetAt      *string `json:"reset_at"`
+	Generation   int     `json:"confirmed_reset_generation"`
+	RemainingPct float64 `json:"remaining_percent"`
 }
 
 type provView struct {
@@ -161,10 +161,10 @@ type groupState struct {
 	me      *provMe
 	meAt    int64
 	lastErr string
-	keys    map[string]bool       // key prefixes of this provider account
-	cur     map[string]*window    // service/kind -> open window
-	queue   map[string][]*qEntry  // service/kind -> pending spending
-	rate    map[string]float64    // service/kind -> %/$ of the previous window
+	keys    map[string]bool      // key prefixes of this provider account
+	cur     map[string]*window   // service/kind -> open window
+	queue   map[string][]*qEntry // service/kind -> pending spending
+	rate    map[string]float64   // service/kind -> %/$ of the previous window
 	cancel  context.CancelFunc
 }
 

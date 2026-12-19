@@ -110,19 +110,19 @@ type part struct {
 }
 
 type windowOut struct {
-	Kind      string  `json:"kind"`
-	Used      float64 `json:"used"`
-	Remaining float64 `json:"remaining"`
-	ResetAt   int64   `json:"reset_at"`
-	Start     int64   `json:"start"`
-	Parts     []part  `json:"parts"`
-	Untracked float64 `json:"untracked"` // grew while no device spent tokens
-	Before    float64 `json:"before"`    // spent before monitoring started
-	Over      float64 `json:"over"`      // estimated spending past the exhausted share
-	LimitPct  float64 `json:"limit_pct"` // the key's share of the whole subscription
-	SharedRemaining *float64 `json:"shared_remaining,omitempty"`
-	History   [][2]float64 `json:"history"`
-	Resets    []resetInfo `json:"resets,omitempty"`
+	Kind            string       `json:"kind"`
+	Used            float64      `json:"used"`
+	Remaining       float64      `json:"remaining"`
+	ResetAt         int64        `json:"reset_at"`
+	Start           int64        `json:"start"`
+	Parts           []part       `json:"parts"`
+	Untracked       float64      `json:"untracked"` // grew while no device spent tokens
+	Before          float64      `json:"before"`    // spent before monitoring started
+	Over            float64      `json:"over"`      // estimated spending past the exhausted share
+	LimitPct        float64      `json:"limit_pct"` // the key's share of the whole subscription
+	SharedRemaining *float64     `json:"shared_remaining,omitempty"`
+	History         [][2]float64 `json:"history"`
+	Resets          []resetInfo  `json:"resets,omitempty"`
 }
 
 type resetInfo struct {
@@ -131,13 +131,13 @@ type resetInfo struct {
 }
 
 type serviceOut struct {
-	ID          string         `json:"id"`
-	Plan        string         `json:"plan"`
-	KeyPrefix   string         `json:"key_prefix"`
-	Status      string         `json:"status"`
-	BillingUntil string        `json:"billing_until"`
-	Windows     []windowOut    `json:"windows"`
-	Stats       map[string]any `json:"stats"`
+	ID           string         `json:"id"`
+	Plan         string         `json:"plan"`
+	KeyPrefix    string         `json:"key_prefix"`
+	Status       string         `json:"status"`
+	BillingUntil string         `json:"billing_until"`
+	Windows      []windowOut    `json:"windows"`
+	Stats        map[string]any `json:"stats"`
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
@@ -451,8 +451,8 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		return scanAgg(rows, 1)
 	}
 	out["tokens"] = map[string]any{
-		"totals":   query(`'all'`, ``),
-		"by_model": query(`model`, `ORDER BY 9 DESC`),
+		"totals":    query(`'all'`, ``),
+		"by_model":  query(`model`, `ORDER BY 9 DESC`),
 		"by_device": query(`device_id`, `ORDER BY 9 DESC`),
 		"by_effort": query(`effort`, `ORDER BY 9 DESC`),
 	}
@@ -612,12 +612,12 @@ func (s *Server) handleAdminGroups(w http.ResponseWriter, r *http.Request) {
 		Devices int    `json:"devices"`
 	}
 	type gout struct {
-		ID        int64  `json:"id"`
-		Name      string `json:"name"`
-		HasKey    bool   `json:"has_key"`
-		KeyHint   string `json:"key_hint"`
-		Error     string `json:"error,omitempty"`
-		Users     []uo   `json:"users"`
+		ID      int64  `json:"id"`
+		Name    string `json:"name"`
+		HasKey  bool   `json:"has_key"`
+		KeyHint string `json:"key_hint"`
+		Error   string `json:"error,omitempty"`
+		Users   []uo   `json:"users"`
 	}
 	var out []gout
 	rows, _ := s.db.Query(`SELECT id, name, provider_key FROM groups ORDER BY id`)
@@ -793,8 +793,9 @@ func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
-// statusLines are shown in the tray menu of every agent of the group.
-func (s *Server) statusLines(gid int64) []proto.StatusLine {
+// statusLinesFor is what the tray window of one device shows: the limits of
+// its group and how much of them this device spent.
+func (s *Server) statusLinesFor(gid, dev int64) []proto.StatusLine {
 	me, _, _ := s.tracker.snapshot(gid)
 	if me == nil {
 		return nil
@@ -810,7 +811,13 @@ func (s *Server) statusLines(gid int64) []proto.StatusLine {
 			if !pw.Available {
 				continue
 			}
-			out = append(out, proto.StatusLine{Service: svc, Kind: k.id, Left: 100 - pw.UsedOfLimit, ResetAt: parseTime(pw.ResetAt)})
+			l := proto.StatusLine{Service: svc, Kind: k.id, Left: 100 - pw.UsedOfLimit, ResetAt: parseTime(pw.ResetAt), Plan: me.Plans[svc]}
+			var wid int64
+			if s.db.QueryRow(`SELECT id FROM windows WHERE group_id=? AND service=? AND kind=? AND end_ts IS NULL ORDER BY id DESC LIMIT 1`, gid, svc, k.id).Scan(&wid) == nil {
+				s.db.QueryRow(`SELECT COALESCE(SUM(pct),0) FROM attrib WHERE window_id=? AND device_id=?`, wid, dev).Scan(&l.Device)
+				s.db.QueryRow(`SELECT COALESCE(SUM(pct),0) FROM attrib_log WHERE window_id=? AND device_id=? AND over=1`, wid, dev).Scan(&l.Over)
+			}
+			out = append(out, l)
 		}
 	}
 	return out

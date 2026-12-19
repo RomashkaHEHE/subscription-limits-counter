@@ -21,15 +21,15 @@ import (
 var webFS embed.FS
 
 type Config struct {
-	Addr         string        // listen address, e.g. 127.0.0.1:8130
-	DataDir      string        // sqlite + releases
-	PublicURL    string        // https://limits.example.com
-	ProviderURL  string        // https://ai.fffq.uk
-	ProviderHosts []string     // hosts agents should count, default: host of ProviderURL
-	PollEvery    time.Duration // provider poll interval
-	GitHubRepo   string        // owner/name, source of agent releases
-	ReleaseToken string        // shared secret for the CI release hook
-	SourceURL    string        // link in the dashboard footer
+	Addr          string        // listen address, e.g. 127.0.0.1:8130
+	DataDir       string        // sqlite + releases
+	PublicURL     string        // https://limits.example.com
+	ProviderURL   string        // https://ai.fffq.uk
+	ProviderHosts []string      // hosts agents should count, default: host of ProviderURL
+	PollEvery     time.Duration // provider poll interval
+	GitHubRepo    string        // owner/name, source of agent releases
+	ReleaseToken  string        // shared secret for the CI release hook
+	SourceURL     string        // link in the dashboard footer
 }
 
 type Server struct {

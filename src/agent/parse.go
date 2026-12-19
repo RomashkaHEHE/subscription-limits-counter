@@ -39,7 +39,6 @@ func parseTS(s string) int64 {
 	return t.UnixMilli()
 }
 
-
 // ---- Claude Code: <claude>/projects/<project>/<session>.jsonl ----
 
 var (
