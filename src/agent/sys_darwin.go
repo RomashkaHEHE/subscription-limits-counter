@@ -6,12 +6,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
-const launchLabel = "uk.slc.agent"
+func launchLabel() string {
+	return "uk.slc." + strings.ReplaceAll(autostartName("."), "slc-agent", "agent")
+}
 
 func plistPath() string {
-	return filepath.Join(homeDir(), "Library", "LaunchAgents", launchLabel+".plist")
+	return filepath.Join(homeDir(), "Library", "LaunchAgents", launchLabel()+".plist")
 }
 
 func installAutostart(exe string) error {
@@ -20,16 +23,24 @@ func installAutostart(exe string) error {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>%s</string>
-  <key>ProgramArguments</key><array><string>%s</string><string>run</string></array>
+  <key>ProgramArguments</key><array>%s</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Interactive</string>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict>
 </plist>
-`, launchLabel, xmlEscape(exe))
+`, launchLabel(), progArgs(exe))
 	os.MkdirAll(filepath.Dir(plistPath()), 0o755)
 	return os.WriteFile(plistPath(), []byte(plist), 0o644)
+}
+
+func progArgs(exe string) string {
+	s := "<string>" + xmlEscape(exe) + "</string>"
+	for _, a := range RunArgs() {
+		s += "<string>" + xmlEscape(a) + "</string>"
+	}
+	return s
 }
 
 func xmlEscape(s string) string {
@@ -50,14 +61,14 @@ func xmlEscape(s string) string {
 }
 
 func removeAutostart() {
-	exec.Command("launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid())+"/"+launchLabel).Run()
+	exec.Command("launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid())+"/"+launchLabel()).Run()
 	os.Remove(plistPath())
 }
 
 // StartAfterSetup (re)loads the LaunchAgent, which starts the agent.
 func StartAfterSetup(exe string) error {
 	domain := "gui/" + strconv.Itoa(os.Getuid())
-	exec.Command("launchctl", "bootout", domain+"/"+launchLabel).Run()
+	exec.Command("launchctl", "bootout", domain+"/"+launchLabel()).Run()
 	if err := exec.Command("launchctl", "bootstrap", domain, plistPath()).Run(); err != nil {
 		return StartDetached(exe)
 	}

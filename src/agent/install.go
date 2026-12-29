@@ -7,12 +7,15 @@ import (
 
 func InstallAutostart(exe string) error { return installAutostart(exe) }
 
-// Uninstall removes autostart, config and state; the binary stays in place.
+// Uninstall removes autostart, config and state of the selected
+// installation only; the binary stays in place.
 func Uninstall() {
 	removeAutostart()
 	os.Remove(configPath())
 	os.Remove(statePath())
 	os.Remove(filepath.Join(DataDir(), "agent.log"))
+	os.Remove(filepath.Join(DataDir(), "agent.log.1"))
+	os.Remove(filepath.Join(DataDir(), "control.sock"))
 }
 
 // DetectSummary describes found agents for the setup output.

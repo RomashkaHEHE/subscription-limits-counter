@@ -9,7 +9,17 @@ import (
 )
 
 const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
-const runName = "slc-agent"
+
+func runName() string { return autostartName("-") }
+
+// commandLine quotes arguments for CreateProcess.
+func commandLine(exe string, args []string) string {
+	s := syscall.EscapeArg(exe)
+	for _, a := range args {
+		s += " " + syscall.EscapeArg(a)
+	}
+	return s
+}
 
 // persistentEnv reads user, then machine environment from the registry, so
 // variables set after the agent started are seen too.
@@ -40,12 +50,12 @@ func installAutostart(exe string) error {
 		return err
 	}
 	defer k.Close()
-	return k.SetStringValue(runName, `"`+exe+`" run`)
+	return k.SetStringValue(runName(), commandLine(exe, RunArgs()))
 }
 
 func removeAutostart() {
 	if k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.SET_VALUE); err == nil {
-		k.DeleteValue(runName)
+		k.DeleteValue(runName())
 		k.Close()
 	}
 }
@@ -58,7 +68,7 @@ const (
 
 // StartDetached launches `exe run` independent of the current process.
 func StartDetached(exe string) error {
-	cmd := exec.Command(exe, "run")
+	cmd := exec.Command(exe, RunArgs()...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: detachedProcess | createNewProcessGroup}
 	return cmd.Start()
 }

@@ -26,14 +26,23 @@ type Config struct {
 	Since    int64  `json:"since"` // unix ms of installation: older events are history
 	Salt     string `json:"salt"`  // local secret for session hashes; never sent
 
+	// Several agents on one computer: see instance.go.
+	Instance string `json:"instance,omitempty"` // part of the machine id: separate device per instance
+	Control  string `json:"control,omitempty"`  // control address override: "unix:/path" or "127.0.0.1:port"
+	// Headless: a server install run by systemd (no tray, no autostart, the
+	// service environment is authoritative).
+	Headless   bool   `json:"headless,omitempty"`
+	CodexHome  string `json:"codex_home,omitempty"`  // overrides CODEX_HOME
+	ClaudeHome string `json:"claude_home,omitempty"` // overrides CLAUDE_CONFIG_DIR
+
 	// Cached from the server so the agent works offline after a restart.
 	ProviderHosts []string `json:"provider_hosts"`
 	DashboardURL  string   `json:"dashboard_url"`
 	Paused        bool     `json:"paused"`
 }
 
-// DataDir is where the binary, config, state and log live.
-func DataDir() string {
+// baseDataDir is the default data directory of this OS user.
+func baseDataDir() string {
 	home, _ := os.UserHomeDir()
 	switch runtime.GOOS {
 	case "windows":

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -48,22 +49,36 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	tok := "slcd-" + randHex(24)
 	req.Machine = strings.TrimSpace(req.Machine)
-	// One computer = one device per user: a reinstall takes over the old device.
+	req.Instance = strings.TrimSpace(req.Instance)
+	if len(req.Instance) > 32 {
+		req.Instance = req.Instance[:32]
+	}
+	// One installation (computer + agent instance) = one device per user: a
+	// reinstall takes over its old device. The machine id already includes
+	// the instance name, so separate instances never match each other.
 	var id int64
 	reused := false
 	if req.Machine != "" {
-		if tx.QueryRow(`SELECT id FROM devices WHERE user_id=? AND machine=? ORDER BY revoked, id DESC LIMIT 1`, uid, req.Machine).Scan(&id) == nil {
+		var dname string
+		if tx.QueryRow(`SELECT id, name FROM devices WHERE user_id=? AND machine=? ORDER BY revoked, id DESC LIMIT 1`, uid, req.Machine).Scan(&id, &dname) == nil {
+			// Its agent is connected right now: this is most likely a second,
+			// independent agent on the same computer, not a reinstall (the
+			// installer stops the old agent first). Don't take its device over.
+			if !req.Replace && s.agents.online(id) {
+				writeErr(w, 409, fmt.Sprintf("device %d «%s» is connected", id, dname))
+				return
+			}
 			reused = true
-			if _, err := tx.Exec(`UPDATE devices SET name=?, os=?, arch=?, hostname=?, token_hash=?, tray=?, revoked=0 WHERE id=?`,
-				req.Name, req.OS, req.Arch, req.Hostname, hashKey(tok), b2i(req.Tray), id); err != nil {
+			if _, err := tx.Exec(`UPDATE devices SET name=?, os=?, arch=?, hostname=?, token_hash=?, tray=?, revoked=0, instance=? WHERE id=?`,
+				req.Name, req.OS, req.Arch, req.Hostname, hashKey(tok), b2i(req.Tray), req.Instance, id); err != nil {
 				writeErr(w, 500, "db")
 				return
 			}
 		}
 	}
 	if !reused {
-		res, err := tx.Exec(`INSERT INTO devices(user_id, name, os, arch, hostname, machine, token_hash, tray, created) VALUES(?,?,?,?,?,?,?,?,?)`,
-			uid, req.Name, req.OS, req.Arch, req.Hostname, req.Machine, hashKey(tok), b2i(req.Tray), now())
+		res, err := tx.Exec(`INSERT INTO devices(user_id, name, os, arch, hostname, machine, instance, token_hash, tray, created) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			uid, req.Name, req.OS, req.Arch, req.Hostname, req.Machine, req.Instance, hashKey(tok), b2i(req.Tray), now())
 		if err != nil {
 			writeErr(w, 500, "db")
 			return
@@ -304,11 +319,8 @@ func (a *agentRegistry) handleWS(w http.ResponseWriter, r *http.Request) {
 			a.offerUpdateLocked(c)
 			a.mu.Unlock()
 			a.s.db.Exec(`UPDATE devices SET version=?, os=?, arch=?, hostname=?, last_seen=? WHERE id=?`, m.Version, m.OS, m.Arch, m.Hostname, now(), dev)
-			if m.Machine != "" {
-				a.s.db.Exec(`UPDATE devices SET machine=? WHERE id=?`, m.Machine, dev)
-				if a.s.mergeDuplicates(dev) {
-					a.s.hub.notify(gid)
-				}
+			if a.s.helloMachine(dev, m.Machine, m.Instance) && a.s.mergeDuplicates(dev) {
+				a.s.hub.notify(gid)
 			}
 		case "batch":
 			if err := a.s.ingest(dev, gid, m.Events, m.Calls); err != nil {
@@ -369,6 +381,12 @@ func (s *Server) ingest(dev, gid int64, events []proto.Event, calls []proto.Tool
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
+		// Request ids are unique: if another device of the group already
+		// reported this one, both agents watch the same logs (e.g. two
+		// instances given the same CODEX_HOME). Count it once, first wins.
+		if !exists && s.seenElsewhere(tx, "events", "key", e.Key, dev, gid) {
+			continue
+		}
 		if exists {
 			e.Input = max(e.Input, old.Input)
 			e.Output = max(e.Output, old.Output)
@@ -396,7 +414,7 @@ func (s *Server) ingest(dev, gid int64, events []proto.Event, calls []proto.Tool
 		}
 	}
 	for _, c := range calls {
-		if c.ID == "" || c.Name == "" || !s.hostAllowed(c.Host) {
+		if c.ID == "" || c.Name == "" || !s.hostAllowed(c.Host) || s.seenElsewhere(tx, "calls", "id", c.ID, dev, gid) {
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO calls(device_id, id, tool, ts, name, backfill) VALUES(?,?,?,?,?,?)`,
@@ -413,6 +431,14 @@ func (s *Server) ingest(dev, gid int64, events []proto.Event, calls []proto.Tool
 	return nil
 }
 
+// seenElsewhere reports whether another device of the group already stored
+// this request (table/column are constants of the caller).
+func (s *Server) seenElsewhere(tx *sql.Tx, table, col, key string, dev, gid int64) bool {
+	var one int
+	return tx.QueryRow(`SELECT 1 FROM `+table+` t JOIN devices d ON d.id=t.device_id JOIN users u ON u.id=d.user_id
+		WHERE t.`+col+`=? AND t.device_id<>? AND u.group_id=? LIMIT 1`, key, dev, gid).Scan(&one) == nil
+}
+
 // hostOf extracts the host of a base URL.
 func hostOf(raw string) string {
 	u, err := url.Parse(raw)
@@ -426,21 +452,30 @@ func hostOf(raw string) string {
 // into keep: by machine id, or, for devices registered before machine ids
 // existed, by hostname/OS/arch. Their history moves over without doubling
 // (events are keyed by request id). Returns true if anything was merged.
+//
+// Separate agent instances on one computer have different machine ids and
+// are never merged; the hostname fallback only applies to the default
+// instance, and never to a device whose agent is connected (that is a live,
+// separate agent).
 func (s *Server) mergeDuplicates(keep int64) bool {
 	var uid int64
-	var machine, host, osName, arch string
-	if s.db.QueryRow(`SELECT user_id, machine, hostname, os, arch FROM devices WHERE id=?`, keep).Scan(&uid, &machine, &host, &osName, &arch) != nil || machine == "" {
+	var machine, instance, host, osName, arch string
+	if s.db.QueryRow(`SELECT user_id, machine, instance, hostname, os, arch FROM devices WHERE id=?`, keep).Scan(&uid, &machine, &instance, &host, &osName, &arch) != nil || machine == "" {
 		return false
 	}
-	rows, err := s.db.Query(`SELECT id FROM devices WHERE user_id=? AND id<>? AND (machine=? OR (machine='' AND hostname=? AND hostname<>'' AND os=? AND arch=?))`,
-		uid, keep, machine, host, osName, arch)
+	rows, err := s.db.Query(`SELECT id, machine FROM devices WHERE user_id=? AND id<>? AND (machine=? OR (?='' AND machine='' AND hostname=? AND hostname<>'' AND os=? AND arch=?))`,
+		uid, keep, machine, instance, host, osName, arch)
 	if err != nil {
 		return false
 	}
 	var olds []int64
 	for rows.Next() {
 		var id int64
-		rows.Scan(&id)
+		var m string
+		rows.Scan(&id, &m)
+		if m == "" && s.agents.online(id) {
+			continue
+		}
 		olds = append(olds, id)
 	}
 	rows.Close()
@@ -471,4 +506,30 @@ func (s *Server) mergeDuplicates(keep int64) bool {
 		log.Printf("merged duplicate device %d into %d", old, keep)
 	}
 	return len(olds) > 0
+}
+
+// helloMachine records the machine id an agent reports. A device keeps the
+// machine id it has: an agent of one installation that suddenly reports
+// another one (e.g. a copied config run as a different instance) must not
+// pull the other installation's device into it. Returns true if the device
+// has this machine id now, i.e. duplicates may be merged.
+func (s *Server) helloMachine(dev int64, machine, instance string) bool {
+	if machine == "" {
+		return false
+	}
+	var cur, curInst string
+	if s.db.QueryRow(`SELECT machine, instance FROM devices WHERE id=?`, dev).Scan(&cur, &curInst) != nil {
+		return false
+	}
+	switch {
+	case cur == "":
+		s.db.Exec(`UPDATE devices SET machine=?, instance=? WHERE id=?`, machine, instance, dev)
+	case cur != machine:
+		log.Printf("device %d: agent reports another machine id (instance %q); kept the old one, nothing merged", dev, instance)
+		return false
+	case curInst != instance && instance != "":
+		// a hand-made build adopted by the official one under its name
+		s.db.Exec(`UPDATE devices SET instance=? WHERE id=?`, instance, dev)
+	}
+	return true
 }

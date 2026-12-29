@@ -12,12 +12,16 @@ func autostartPath() string {
 	if d == "" {
 		d = filepath.Join(homeDir(), ".config")
 	}
-	return filepath.Join(d, "autostart", "slc-agent.desktop")
+	return filepath.Join(d, "autostart", autostartName("-")+".desktop")
 }
 
 func installAutostart(exe string) error {
 	os.MkdirAll(filepath.Dir(autostartPath()), 0o755)
-	return os.WriteFile(autostartPath(), []byte(fmt.Sprintf("[Desktop Entry]\nType=Application\nName=slc-agent\nExec=\"%s\" run\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n", exe)), 0o644)
+	cmd := fmt.Sprintf("%q", exe)
+	for _, a := range RunArgs() {
+		cmd += " " + fmt.Sprintf("%q", a)
+	}
+	return os.WriteFile(autostartPath(), []byte(fmt.Sprintf("[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n", autostartName("-"), cmd)), 0o644)
 }
 
 func removeAutostart() { os.Remove(autostartPath()) }

@@ -21,8 +21,6 @@ import (
 	"slc/internal/proto"
 )
 
-const controlAddr = "127.0.0.1:47821"
-
 // Agent is the long-running monitor.
 type Agent struct {
 	cfg  *Config
@@ -51,6 +49,10 @@ func New(cfg *Config) *Agent {
 		cfg.Salt = randomHex(32)
 		cfg.Save()
 	}
+	if cfg.Headless {
+		cfg.Tray = false
+	}
+	setEnvOverrides(cfg)
 	return &Agent{cfg: cfg, tail: newTailer(cfg), acks: make(chan int64, 8), connUp: make(chan struct{}, 1), quit: make(chan struct{})}
 }
 
@@ -59,9 +61,9 @@ func (a *Agent) Quit() { a.quitOne.Do(func() { close(a.quit) }) }
 // Run blocks until the agent quits. It returns true if the caller should
 // restart the binary (after an update or a config change).
 func (a *Agent) Run() bool {
-	ln, err := listenControl()
+	ln, err := listenControl(ControlAddr(a.cfg))
 	if err != nil {
-		log.Println("another instance is running:", err)
+		log.Println("another agent of this installation is running:", err)
 		return false
 	}
 	go a.control(ln)
@@ -86,20 +88,6 @@ func (a *Agent) Run() bool {
 	return a.restart
 }
 
-// listenControl binds the single-instance port, waiting a little for a
-// previous instance that is exiting after an update.
-func listenControl() (net.Listener, error) {
-	var err error
-	for i := 0; i < 30; i++ {
-		var ln net.Listener
-		if ln, err = net.Listen("tcp", controlAddr); err == nil {
-			return ln, nil
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	return nil, err
-}
-
 // control serves a tiny local API: the installer stops a running agent with it.
 func (a *Agent) control(ln net.Listener) {
 	mux := http.NewServeMux()
@@ -107,13 +95,20 @@ func (a *Agent) control(ln net.Listener) {
 		w.Write([]byte("ok\n"))
 		go a.Quit()
 	})
+	// restart: re-read the config (a headless re-setup uses it instead of
+	// stopping the agent, which systemd would not start again).
+	mux.HandleFunc("POST /restart", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok\n"))
+		a.restart = true
+		go a.Quit()
+	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		a.statusMu.Lock()
 		defer a.statusMu.Unlock()
 		if a.online {
-			w.Write([]byte("online " + Version + "\n"))
+			w.Write([]byte("online " + Version + " " + a.cfg.Instance + "\n"))
 		} else {
-			w.Write([]byte("offline " + Version + "\n"))
+			w.Write([]byte("offline " + Version + " " + a.cfg.Instance + "\n"))
 		}
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
@@ -162,12 +157,18 @@ func (a *Agent) connLoop(ctx context.Context) {
 			return
 		}
 		if errors.Is(err, errRevoked) {
-			log.Println("device was removed on the server; exiting")
-			// A reinstall on this computer may have written a new config with a
-			// new token meanwhile: only clean up if the config is still ours.
-			if cur, err := LoadConfig(); err == nil && cur.Token == a.cfg.Token {
+			// A reinstall of this installation may have written a new config with
+			// a new token meanwhile: then start over with it. Otherwise the device
+			// was removed on the server and this installation cleans itself up.
+			if cur, err := LoadConfig(); err == nil && cur.Token != a.cfg.Token {
+				log.Println("token replaced by a new setup; restarting")
+				a.restart = true
+			} else {
+				log.Println("device was removed on the server; exiting")
 				os.Remove(configPath())
-				removeAutostart()
+				if !a.cfg.Headless {
+					removeAutostart()
+				}
 			}
 			a.Quit()
 			return
@@ -203,7 +204,7 @@ func (a *Agent) session(ctx context.Context) error {
 	c.SetReadLimit(1 << 20)
 	defer c.CloseNow()
 	host, _ := os.Hostname()
-	if err := wsjson.Write(ctx, c, proto.AgentMsg{Type: "hello", Version: Version, Protocol: proto.Protocol, OS: runtime.GOOS, Arch: runtime.GOARCH, Hostname: host, Machine: MachineID()}); err != nil {
+	if err := wsjson.Write(ctx, c, proto.AgentMsg{Type: "hello", Version: Version, Protocol: proto.Protocol, OS: runtime.GOOS, Arch: runtime.GOARCH, Hostname: host, Machine: MachineID(a.cfg.Instance), Instance: a.cfg.Instance}); err != nil {
 		return err
 	}
 	a.connMu.Lock()
@@ -304,6 +305,9 @@ func (a *Agent) applyConfig(c *proto.AgentConfig) {
 		return
 	}
 	cfgMu.Lock()
+	if a.cfg.Headless {
+		c.Tray = false // no desktop session on a server
+	}
 	trayChanged := a.cfg.Tray != c.Tray
 	a.cfg.Name, a.cfg.Tray, a.cfg.Paused = c.DeviceName, c.Tray, c.Paused
 	a.cfg.ProviderHosts, a.cfg.DashboardURL = c.ProviderHosts, c.DashboardURL

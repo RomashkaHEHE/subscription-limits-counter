@@ -48,7 +48,28 @@ func hostOf(raw string) string {
 
 func homeDir() string { h, _ := os.UserHomeDir(); return h }
 
+// Explicit locations from the config (setup --codex-home/--claude-home), and
+// for headless installs the service environment wins over shell rc files.
+var (
+	envMu        sync.Mutex
+	codexHomeCfg string
+	claudeDirCfg string
+	headlessEnv  bool
+)
+
+func setEnvOverrides(c *Config) {
+	envMu.Lock()
+	codexHomeCfg, claudeDirCfg, headlessEnv = c.CodexHome, c.ClaudeHome, c.Headless
+	envMu.Unlock()
+}
+
 func claudeDir() string {
+	envMu.Lock()
+	d := claudeDirCfg
+	envMu.Unlock()
+	if d != "" {
+		return d
+	}
 	if d := userEnv("CLAUDE_CONFIG_DIR"); d != "" {
 		return d
 	}
@@ -56,6 +77,12 @@ func claudeDir() string {
 }
 
 func codexHome() string {
+	envMu.Lock()
+	d := codexHomeCfg
+	envMu.Unlock()
+	if d != "" {
+		return d
+	}
 	if d := userEnv("CODEX_HOME"); d != "" {
 		return d
 	}
@@ -214,6 +241,14 @@ var (
 
 // userEnv returns a variable as a newly started terminal would see it.
 func userEnv(name string) string {
+	envMu.Lock()
+	headless := headlessEnv
+	envMu.Unlock()
+	if headless {
+		if v := os.Getenv(name); v != "" {
+			return v
+		}
+	}
 	if v, ok := persistentEnv(name); ok {
 		return v
 	}

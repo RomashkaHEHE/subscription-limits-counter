@@ -43,13 +43,32 @@ func (s *Server) handleInstallPs(w http.ResponseWriter, r *http.Request) {
 
 const installSh = `#!/bin/sh
 # slc-agent installer (macOS / Linux). Source: see the link at the bottom of the dashboard.
+#   curl -fsSL URL | sh                                   desktop, asks a few questions
+#   curl -fsSL URL | sh -s -- --headless --instance NAME  server (systemd), several agents per host
+# Options: --instance NAME  --data-dir DIR  --name NAME  --headless  --no-backfill
+#          --codex-home DIR  --claude-home DIR  --control ADDR  --replace
 set -e
 SERVER="@SERVER@"
 CODE="@CODE@"
 
+INSTANCE=""; DATADIR=""; NAME=""; HEADLESS=""; BF=""; EXTRA=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --instance) INSTANCE="$2"; shift 2 ;;
+    --data-dir) DATADIR="$2"; shift 2 ;;
+    --name) NAME="$2"; shift 2 ;;
+    --headless) HEADLESS=1; shift ;;
+    --no-backfill) BF=false; shift ;;
+    --codex-home|--claude-home|--control) EXTRA="$EXTRA $1=$2"; shift 2 ;;
+    --replace) EXTRA="$EXTRA --replace"; shift ;;
+    *) echo "Неизвестный параметр: $1" >&2; exit 2 ;;
+  esac
+done
+case "$INSTANCE" in *[!a-z0-9_-]*) echo "--instance: только a-z 0-9 _ -" >&2; exit 2 ;; esac
+
 case "$(uname -s)" in
-  Darwin) OS=darwin; DIR="$HOME/Library/Application Support/slc" ;;
-  Linux)  OS=linux;  DIR="${XDG_DATA_HOME:-$HOME/.local/share}/slc" ;;
+  Darwin) OS=darwin; BASE="$HOME/Library/Application Support/slc" ;;
+  Linux)  OS=linux;  BASE="${XDG_DATA_HOME:-$HOME/.local/share}/slc" ;;
   *) echo "Неподдерживаемая ОС: $(uname -s)" >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
@@ -57,9 +76,16 @@ case "$(uname -m)" in
   arm64|aarch64) ARCH=arm64 ;;
   *) echo "Неподдерживаемая архитектура: $(uname -m)" >&2; exit 1 ;;
 esac
+if [ -n "$DATADIR" ]; then DIR="$DATADIR"
+elif [ -n "$INSTANCE" ]; then DIR="$BASE/instances/$INSTANCE"
+else DIR="$BASE"; fi
 
 mkdir -p "$DIR"
-curl -fsS -m 3 -X POST http://127.0.0.1:47821/quit >/dev/null 2>&1 && sleep 1 || true
+# The default agent of this user is stopped by its historical port; other
+# installations are handled by setup itself.
+if [ -z "$INSTANCE$DATADIR$HEADLESS" ]; then
+  curl -fsS -m 3 -X POST http://127.0.0.1:47821/quit >/dev/null 2>&1 && sleep 1 || true
+fi
 echo "Загрузка агента ($OS/$ARCH)…"
 curl -fsSL "$SERVER/dl/latest/$OS/$ARCH" -o "$DIR/slc-agent.new"
 chmod +x "$DIR/slc-agent.new"
@@ -68,17 +94,23 @@ mv -f "$DIR/slc-agent.new" "$DIR/slc-agent"
 
 HOST="$(hostname -s 2>/dev/null || hostname)"
 [ "$OS" = darwin ] && HOST="$(scutil --get ComputerName 2>/dev/null || echo "$HOST")"
-NAME=""; TRAY=""; BF=""
-if [ -r /dev/tty ] && ( : </dev/tty ) 2>/dev/null; then
-  printf "Название устройства [%s]: " "$HOST"; read -r NAME </dev/tty || true
+[ -n "$INSTANCE" ] && HOST="$HOST · $INSTANCE"
+TRAY=""
+if [ -z "$HEADLESS" ] && [ -r /dev/tty ] && ( : </dev/tty ) 2>/dev/null; then
+  [ -z "$NAME" ] && { printf "Название устройства [%s]: " "$HOST"; read -r NAME </dev/tty || true; }
   printf "Значок в трее? [Y/n]: "; read -r TRAY </dev/tty || true
-  printf "Загрузить историю за 7 дней? [Y/n]: "; read -r BF </dev/tty || true
+  [ -z "$BF" ] && { printf "Загрузить историю за 7 дней? [Y/n]: "; read -r BF </dev/tty || true; }
 fi
 [ -z "$NAME" ] && NAME="$HOST"
 case "$TRAY" in n|N|н|Н|no|нет) TRAY=false ;; *) TRAY=true ;; esac
-case "$BF" in n|N|н|Н|no|нет) BF=false ;; *) BF=true ;; esac
+case "$BF" in n|N|н|Н|no|нет|false) BF=false ;; *) BF=true ;; esac
 
-"$DIR/slc-agent" setup --server "$SERVER" --code "$CODE" --name "$NAME" --tray="$TRAY" --backfill="$BF"
+set -- setup --server "$SERVER" --code "$CODE" --name "$NAME" --backfill="$BF"
+if [ -n "$HEADLESS" ]; then set -- "$@" --headless; else set -- "$@" --tray="$TRAY"; fi
+if [ -n "$DATADIR" ]; then set -- "$@" --data-dir "$DIR"; fi
+if [ -n "$INSTANCE" ]; then set -- "$@" --instance "$INSTANCE"; fi
+# shellcheck disable=SC2086
+"$DIR/slc-agent" "$@" $EXTRA
 `
 
 const installPs = `# slc-agent installer (Windows). Source: see the link at the bottom of the dashboard.

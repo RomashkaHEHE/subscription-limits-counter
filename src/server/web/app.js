@@ -124,36 +124,66 @@ function periodRange() {
   return [start || now - 7 * 864e5, now];
 }
 
+let overviewId = 0, usageId = 0;
 async function loadOverview() {
+  const id = ++overviewId;
   const g = S.me.user.is_admin && S.group ? '?group=' + S.group : '';
-  S.ov = await api('/api/overview' + g);
+  const ov = await api('/api/overview' + g);
+  if (id !== overviewId) return false;
+  S.ov = ov;
+  return true;
 }
 async function loadUsage() {
+  const id = ++usageId, group = S.group;
   const [from, to] = periodRange();
   const p = new URLSearchParams({ from, to: to + 60000, tz: -new Date().getTimezoneOffset() });
   if (S.me.user.is_admin && S.group) p.set('group', S.group);
   p.set('service', curSvc());
   for (const k of ['user', 'device', 'model']) if (S[k]) p.set(k, S[k]);
-  S.usage = await api('/api/usage?' + p);
+  const usage = await api('/api/usage?' + p);
+  if (id === usageId && group === S.group) S.usage = usage;
 }
 
-let es, usageTimer;
+let es, pollTimer, refreshTimer, refreshing = false, pending = false;
+function dashboardVisible() {
+  return S.me && S.route === 'main' && !document.hidden;
+}
+
+// Keep the first deadline even when notifications arrive continuously.
+function scheduleRefresh() {
+  if (!dashboardVisible() || refreshTimer) return;
+  if (refreshing) { pending = true; return; }
+  refreshTimer = setTimeout(async () => {
+    refreshTimer = null;
+    if (!dashboardVisible()) return;
+    refreshing = true;
+    try {
+      if (await loadOverview() && dashboardVisible()) {
+        renderMain();
+        await loadUsage();
+        if (dashboardVisible()) renderMain();
+      }
+    } catch (e) { console.error(e); }
+    finally {
+      refreshing = false;
+      if (pending) { pending = false; scheduleRefresh(); }
+    }
+  }, 1000);
+}
+
 function connectStream() {
   if (es) es.close();
+  S.live = false;
+  if (!window.EventSource) return;
   const g = S.me.user.is_admin && S.group ? '?group=' + S.group : '';
   es = new EventSource('/api/stream' + g);
-  es.onopen = () => { S.live = true; paintLive(); };
+  es.onopen = () => { S.live = true; paintLive(); scheduleRefresh(); };
   es.onerror = () => { S.live = false; paintLive(); };
-  es.onmessage = async () => {
-    if (S.route !== 'main') return;
-    try { await loadOverview(); renderMain(); } catch (e) {}
-    clearTimeout(usageTimer);
-    usageTimer = setTimeout(async () => { try { await loadUsage(); renderMain(); } catch (e) {} }, 2500);
-  };
+  es.onmessage = scheduleRefresh;
 }
 function paintLive() {
   const el = document.querySelector('.live');
-  if (el) { el.classList.toggle('on', S.live); el.setAttribute('data-tip', S.live ? 'обновляется в реальном времени' : 'нет связи с сервером'); }
+  if (el) { el.classList.toggle('on', S.live); el.setAttribute('data-tip', S.live ? 'обновляется в реальном времени' : 'проверка данных каждые 15 секунд'); }
 }
 
 // ---------- shell ----------
@@ -166,13 +196,16 @@ async function boot() {
   if (S.me.user.is_admin && !groups.some(g => g.id === S.group)) S.group = groups[0] ? groups[0].id : 0;
   await refreshAll();
   connectStream();
-  setInterval(() => { if (S.route === 'main') renderMain(); }, 30000); // countdowns
+  clearInterval(pollTimer);
+  pollTimer = setInterval(scheduleRefresh, 15000);
+  document.addEventListener('visibilitychange', scheduleRefresh);
+  window.addEventListener('online', scheduleRefresh);
 }
 
 async function refreshAll() {
   try {
     if (S.route === 'admin') S.adminGroups = await api('/api/admin/groups');
-    else { await loadOverview(); await loadUsage(); }
+    else if (await loadOverview()) await loadUsage();
   } catch (e) { console.error(e); }
   render();
 }
@@ -244,7 +277,7 @@ function clearFilters() { S.user = S.device = 0; S.model = ''; }
 
 function setFilter(patch) {
   Object.assign(S, patch);
-  loadUsage().then(renderMain).catch(() => {});
+  loadUsage().then(() => { if (dashboardVisible()) renderMain(); }).catch(() => {});
   renderMain();
 }
 
@@ -556,6 +589,7 @@ function devicePanel(d) {
   const props = [
     d.online ? h('span', { class: 'ok' }, 'онлайн') : h('span', {}, 'был ' + fmtAgo(d.last_seen)),
     d.os ? `${d.os}/${d.arch}` : null,
+    d.instance ? 'экземпляр ' + d.instance : null,
     d.version ? 'агент ' + d.version : null,
     d.paused ? h('span', { class: 'bad' }, 'на паузе') : null,
     d.revoked ? h('span', { class: 'bad' }, 'удалено') : null,
@@ -592,20 +626,27 @@ function modal(title, body) {
 }
 
 function copyBtn(text) {
-  return h('button', { onclick: async e => { await navigator.clipboard.writeText(text); e.target.textContent = 'скопировано'; setTimeout(() => e.target.textContent = 'копировать', 1500); } }, 'копировать');
+  return h('button', { onclick: async e => { await navigator.clipboard.writeText(typeof text === 'function' ? text() : text); e.target.textContent = 'скопировано'; setTimeout(() => e.target.textContent = 'копировать', 1500); } }, 'копировать');
 }
 
 async function installModal() {
   let r;
   try { r = await api('/api/enroll-code', { method: 'POST' }); } catch (e) { alert(e.message); return; }
-  let os = detectOS();
+  let os = detectOS(), inst = 'server';
   const body = h('div', {});
+  const serverCmd = () => r.sh + ' -s -- --headless --instance ' + (inst || 'server');
   const paint = () => {
     body.textContent = '';
-    const cmd = os === 'windows' ? r.ps : r.sh;
+    const cmd = os === 'windows' ? r.ps : os === 'server' ? serverCmd() : r.sh;
+    const code = h('code', { class: 'mono' }, cmd);
+    const copy = copyBtn(() => code.textContent);
     body.append(
-      seg([['windows', 'Windows'], ['macos', 'macOS'], ['linux', 'Linux']], os, v => { os = v; paint(); }),
-      h('div', { class: 'cmd' }, h('code', { class: 'mono' }, cmd), copyBtn(cmd)),
+      seg([['windows', 'Windows'], ['macos', 'macOS'], ['linux', 'Linux'], ['server', 'Сервер']], os, v => { os = v; paint(); }),
+      os === 'server' ? h('div', { class: 'form', style: { marginTop: '10px' } },
+        h('input', { class: 'mono', value: inst, placeholder: 'экземпляр', title: 'Имя экземпляра: у каждого агента на одной машине своё (a-z 0-9 _ -)',
+          oninput: e => { inst = e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32); e.target.value = inst; code.textContent = serverCmd(); } }),
+        q('Linux + systemd, без интерфейса. Запускайте от системного пользователя проекта. Несколько агентов на одном сервере — разные экземпляры: у каждого своё устройство, статистика и обновления. В конце команда выведет юнит systemd.')) : null,
+      h('div', { class: 'cmd' }, code, copy),
       h('div', { class: 'faint', style: { fontSize: '12px' } },
         os === 'windows' ? 'PowerShell' : 'Терминал', ' · код одноразовый, действует до ',
         new Date(r.expires).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })));

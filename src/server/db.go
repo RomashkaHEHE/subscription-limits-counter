@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS events_dev_ts ON events(device_id, ts);
+CREATE INDEX IF NOT EXISTS events_key ON events(key);
 CREATE TABLE IF NOT EXISTS calls (
   device_id INTEGER NOT NULL,
   id TEXT NOT NULL,
@@ -84,6 +85,7 @@ CREATE TABLE IF NOT EXISTS calls (
   PRIMARY KEY (device_id, id)
 );
 CREATE INDEX IF NOT EXISTS calls_ts ON calls(ts);
+CREATE INDEX IF NOT EXISTS calls_id ON calls(id);
 CREATE TABLE IF NOT EXISTS windows (
   id INTEGER PRIMARY KEY,
   group_id INTEGER NOT NULL,
@@ -160,6 +162,9 @@ func hasColumn(db *sql.DB, table, col string) bool {
 func migrate(db *sql.DB) error {
 	if !hasColumn(db, "devices", "machine") {
 		db.Exec(`ALTER TABLE devices ADD COLUMN machine TEXT NOT NULL DEFAULT ''`)
+	}
+	if !hasColumn(db, "devices", "instance") {
+		db.Exec(`ALTER TABLE devices ADD COLUMN instance TEXT NOT NULL DEFAULT ''`)
 	}
 	if !hasColumn(db, "windows", "att_pct") {
 		db.Exec(`ALTER TABLE windows ADD COLUMN att_pct REAL NOT NULL DEFAULT 0`)

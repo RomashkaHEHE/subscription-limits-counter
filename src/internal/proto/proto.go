@@ -50,7 +50,8 @@ type AgentMsg struct {
 	OS       string `json:"os,omitempty"`
 	Arch     string `json:"arch,omitempty"`
 	Hostname string `json:"hostname,omitempty"`
-	Machine  string `json:"machine,omitempty"` // hashed OS machine id
+	Machine  string `json:"machine,omitempty"`  // hashed OS machine id (+ instance name)
+	Instance string `json:"instance,omitempty"` // named agent instance on this computer, "" = default
 
 	// batch
 	Seq    int64      `json:"seq,omitempty"`
@@ -126,8 +127,13 @@ type EnrollRequest struct {
 	OS       string `json:"os"`
 	Arch     string `json:"arch"`
 	Hostname string `json:"hostname"`
-	Machine  string `json:"machine"` // hashed OS machine id: one device per computer and user
+	Machine  string `json:"machine"` // hashed OS machine id (+ instance): one device per computer, instance and user
+	Instance string `json:"instance,omitempty"`
 	Tray     bool   `json:"tray"`
+	// Replace takes the device over even if an agent with the same machine id
+	// is connected right now (normally that means a second, separate agent
+	// that needs its own --instance).
+	Replace bool `json:"replace,omitempty"`
 }
 
 // EnrollResponse returns the device credentials.

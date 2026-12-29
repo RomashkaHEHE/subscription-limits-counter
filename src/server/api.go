@@ -53,6 +53,7 @@ type devInfo struct {
 	Tray     bool            `json:"tray"`
 	Paused   bool            `json:"paused"`
 	Revoked  bool            `json:"revoked"`
+	Instance string          `json:"instance,omitempty"`
 	Detect   json.RawMessage `json:"detect,omitempty"`
 }
 
@@ -74,12 +75,12 @@ func (s *Server) groupMembers(gid int64) ([]*userInfo, map[int64]*devInfo) {
 	}
 	rows.Close()
 	devs := map[int64]*devInfo{}
-	rows, _ = s.db.Query(`SELECT d.id, d.user_id, d.name, d.os, d.arch, d.version, d.last_seen, d.tray, d.paused, d.revoked, d.detect
+	rows, _ = s.db.Query(`SELECT d.id, d.user_id, d.name, d.os, d.arch, d.version, d.last_seen, d.tray, d.paused, d.revoked, d.instance, d.detect
 		FROM devices d JOIN users u ON u.id=d.user_id WHERE u.group_id=? ORDER BY d.id`, gid)
 	for rows.Next() {
 		var d devInfo
 		var det string
-		rows.Scan(&d.ID, &d.UserID, &d.Name, &d.OS, &d.Arch, &d.Version, &d.LastSeen, &d.Tray, &d.Paused, &d.Revoked, &det)
+		rows.Scan(&d.ID, &d.UserID, &d.Name, &d.OS, &d.Arch, &d.Version, &d.LastSeen, &d.Tray, &d.Paused, &d.Revoked, &d.Instance, &det)
 		if det != "" {
 			d.Detect = json.RawMessage(det)
 		}
