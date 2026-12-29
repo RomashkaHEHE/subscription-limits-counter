@@ -86,7 +86,7 @@ h2 .sp { flex: 1; }
 .bar { display: flex; height: 10px; background: #18181b; margin: 4px 0 12px; position: relative; }
 .bar > i { display: block; height: 100%; }
 .bar > i.before { background: repeating-linear-gradient(135deg, #2b2b30 0 3px, #202024 3px 6px); }
-.bar > i.untracked { background: #34343a; }
+.bar > i.untracked { background: #141416 radial-gradient(#9a9aa0 30%, transparent 32%) 0 0 / 3px 3px; }
 .bar > i:hover { filter: brightness(1.25); }
 .spark { display: block; width: 100%; height: 34px; margin: -4px 0 8px; }
 
@@ -200,3 +200,4 @@ details.more > summary::before { content: '▸ '; }
 details.more[open] > summary::before { content: '▾ '; }
 details.more > summary:hover { color: var(--muted); }
 @media (max-width: 640px) { .kpis.kpis4 { grid-template-columns: repeat(2, 1fr); } }
+.sw.untracked { background: #141416 radial-gradient(#9a9aa0 30%, transparent 32%) 0 0 / 3px 3px; box-shadow: inset 0 0 0 1px #55555b; }

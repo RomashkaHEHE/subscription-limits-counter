@@ -123,6 +123,7 @@ type windowOut struct {
 	LimitPct        float64      `json:"limit_pct"` // the key's share of the whole subscription
 	SharedRemaining *float64     `json:"shared_remaining,omitempty"`
 	History         [][2]float64 `json:"history"`
+	UntrackedAt     [][2]float64 `json:"untracked_at,omitempty"` // [ts, pct] of each growth nobody explained
 	Resets          []resetInfo  `json:"resets,omitempty"`
 }
 
@@ -256,6 +257,15 @@ func (s *Server) fillWindow(gid int64, svc, kind string, wo *windowOut, devs map
 		var u float64
 		rows.Scan(&ts, &u)
 		wo.History = append(wo.History, [2]float64{float64(ts), u})
+	}
+	rows.Close()
+	// When the untracked growth happened.
+	rows, _ = s.db.Query(`SELECT ts, pct FROM attrib_log WHERE window_id=? AND device_id=0 AND pct>0 ORDER BY ts`, wid)
+	for rows.Next() {
+		var ts int64
+		var pct float64
+		rows.Scan(&ts, &pct)
+		wo.UntrackedAt = append(wo.UntrackedAt, [2]float64{float64(ts), pct})
 	}
 	rows.Close()
 	// Recent resets (planned and unplanned), last 30 days.
@@ -416,9 +426,11 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		return out
 	}
 
+	// Hourly up to a week, so it is visible at what time spending (and
+	// untracked growth) happened.
 	span := to - from
 	bucket := int64(3600_000)
-	if span > 4*86400_000 {
+	if span > 8*86400_000 {
 		bucket = 86400_000
 	}
 	if span <= 6*3600_000 {
@@ -434,6 +446,25 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		"by_model":  pq(`l.model`, 1, `ORDER BY p_+o_ DESC`),
 		"sessions":  pq(`l.session`, 1, `HAVING l.session<>'' ORDER BY p_+o_ DESC LIMIT 20`),
 		"series":    pq(bexpr+`, l.device_id`, 2, `ORDER BY 1`),
+	}
+	// Untracked growth belongs to the whole group; with a user or device
+	// selected it is still shown in the chart as context (not in totals).
+	if uf != 0 || df != 0 {
+		var ua []any
+		uw := `l.device_id=0 AND l.ts>=? AND l.ts<? AND w.group_id=? AND w.service=? AND w.kind=?`
+		ua = append(ua, from, to, gid, svc, kind)
+		urows, err := s.db.QueryContext(ctx, `SELECT `+bexpr+`, SUM(l.pct) FROM attrib_log l JOIN windows w ON w.id=l.window_id WHERE `+uw+` GROUP BY 1 ORDER BY 1`, ua...)
+		var us [][2]float64
+		if err == nil {
+			for urows.Next() {
+				var t int64
+				var p float64
+				urows.Scan(&t, &p)
+				us = append(us, [2]float64{float64(t), p})
+			}
+			urows.Close()
+		}
+		out["untracked_context"] = us
 	}
 
 	// ---- tokens (secondary) ----

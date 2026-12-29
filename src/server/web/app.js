@@ -354,7 +354,7 @@ function windowBlock(s, w) {
     }
   }
   if (w.before > 0.05) rows.push(h('tr', {}, h('td', { class: 'faint' }, h('span', { class: 'caret' }), h('span', { class: 'sw', style: { background: '#2b2b30' } }), 'до мониторинга'), h('td', { class: 'n faint' }, fmtPct(w.before)), h('td', {})));
-  if (w.untracked > 0.05) rows.push(h('tr', {}, h('td', { class: 'faint' }, h('span', { class: 'caret' }), h('span', { class: 'sw', style: { background: '#34343a' } }), 'не отслежено',
+  if (w.untracked > 0.05) rows.push(h('tr', {}, h('td', { class: 'faint' }, h('span', { class: 'caret' }), h('span', { class: 'sw untracked' }), 'не отслежено',
     q('Лимит вырос, когда ни одно устройство с мониторингом не тратило токены: устройство без агента или задержка данных провайдера.')), h('td', { class: 'n faint' }, fmtPct(w.untracked)), h('td', {})));
 
   const resets = (w.resets || []).filter(r => r.reason !== 'planned' && r.ts > w.start - 86400e3);
@@ -392,10 +392,18 @@ function sparkline(w) {
     const atEnd = last[1] + rate * (end - last[0]);
     proj = svg('line', { x1: nowX, y1: Y(last[1]), x2: W, y2: Y(Math.min(atEnd, 110)), stroke: '#55555b', 'stroke-dasharray': '2 3', 'stroke-width': 1 });
   }
+  // moments of untracked growth: ticks along the bottom
+  const marks = (w.untracked_at || []).filter(([t]) => t >= x0).map(([t, p]) => {
+    const x = X(t), hh = Math.min(H - 4, 3 + p * 2);
+    return svg('g', { 'data-tip': `${fmtWhen(t)} — не отслежено +${fmtPct(p)}` },
+      svg('rect', { x: x - 3, y: 0, width: 6, height: H, fill: 'transparent' }),
+      svg('rect', { x: x - 0.75, y: H - hh, width: 1.5, height: hh, fill: '#c9c9cd' }));
+  });
   return svg('svg', { class: 'spark', viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' },
     svg('line', { x1: 0, y1: Y(100), x2: W, y2: Y(100), stroke: '#1f1f22', 'stroke-width': 1 }),
     proj,
-    svg('path', { d, fill: 'none', stroke: '#8b8b91', 'stroke-width': 1.2, 'vector-effect': 'non-scaling-stroke' }));
+    svg('path', { d, fill: 'none', stroke: '#8b8b91', 'stroke-width': 1.2, 'vector-effect': 'non-scaling-stroke' }),
+    marks);
 }
 
 // ---------- analytics ----------
@@ -512,13 +520,17 @@ function tokensBlock(tk) {
 }
 
 function chart(u) {
-  const series = u.series || [];
+  // Untracked growth (no device with an agent was spending) is drawn dotted
+  // at the bottom of each bar, so it is visible when it happened. With a
+  // user or device selected it is the whole group's, shown as context.
+  const ctx = u.untracked_context || [];
+  const series = (u.series || []).concat(ctx.map(([t, p]) => ({ key: String(t), key2: '0', pct: p, over: 0 })));
   const box = h('div', { class: 'chart' });
   if (!series.length) { box.append(h('div', { class: 'empty' }, 'нет данных за период')); return box; }
   const byDevice = !!(S.user || S.device);
   const keyOf = r => +r.key2 === 0 ? 'u0' : byDevice ? +r.key2 : ((devById(+r.key2) || {}).user_id || 0);
-  const colorOf = k => k === 'u0' ? '#34343a' : byDevice ? devColor(k) : userColor(k);
-  const nameOf = k => k === 'u0' ? 'не отслежено' : byDevice ? ((devById(k) || {}).name || '#' + k) : userName(k);
+  const colorOf = k => k === 'u0' ? 'url(#untracked)' : byDevice ? devColor(k) : userColor(k);
+  const nameOf = k => k === 'u0' ? (ctx.length ? 'не отслежено · вся группа' : 'не отслежено') : byDevice ? ((devById(k) || {}).name || '#' + k) : userName(k);
   const buckets = new Map();
   const keys = new Set();
   for (const r of series) {
@@ -541,7 +553,7 @@ function chart(u) {
   const g = [];
   const fmtT = t => step >= 864e5 ? new Date(t).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) :
     new Date(t).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-  const order = [...keys].sort((a, b) => (a === 'u0') - (b === 'u0'));
+  const order = [...keys].sort((a, b) => (b === 'u0') - (a === 'u0'));
   times.forEach((t, i) => {
     const b = nearest(t);
     let y = H;
@@ -553,8 +565,9 @@ function chart(u) {
         if (val <= 0) continue;
         const hh = val / max * (H - 8);
         y -= hh;
-        g.push(svg('rect', { x: (i * bw + bw * 0.12).toFixed(1), y: y.toFixed(1), width: Math.max(bw * 0.76, 1).toFixed(1), height: Math.max(hh, 0.5).toFixed(1),
-          fill: over ? 'url(#hatch)' : colorOf(k), stroke: over ? colorOf(k) : null, 'stroke-width': over ? 0.6 : null }));
+        const un = k === 'u0';
+        g.push(svg('rect', { x: (i * bw + bw * 0.12).toFixed(1), y: y.toFixed(1), width: Math.max(bw * 0.76, 1).toFixed(1), height: Math.max(hh, un ? 2 : 0.5).toFixed(1),
+          fill: over ? 'url(#hatch)' : colorOf(k), stroke: over ? colorOf(k) : un ? '#8b8b91' : null, 'stroke-width': over || un ? 0.6 : null, 'vector-effect': un ? 'non-scaling-stroke' : null }));
       }
       lines.push(`${nameOf(k)}: ${pp(v.pct)}${v.over > 0.005 ? ' +' + pp(v.over) + ' сверх' : ''}`);
     }
@@ -564,15 +577,18 @@ function chart(u) {
   const every = Math.ceil(n / 8);
   times.forEach((t, i) => {
     if (i % every) return;
-    const label = step >= 864e5 ? fmtT(t) : new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+    const multiDay = u.to - u.from > 36 * 3600e3;
+    const label = step >= 864e5 || multiDay ? fmtT(t) : new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     axis.push(svg('text', { x: i * bw + 2, y: H + 14, fill: '#55555b', 'font-size': 11 }, label));
   });
   box.append(svg('svg', { viewBox: `0 0 ${W} ${H + 18}`, preserveAspectRatio: 'none', style: 'height:170px' },
     svg('defs', {}, svg('pattern', { id: 'hatch', width: 4, height: 4, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' },
-      svg('rect', { width: 2, height: 4, fill: '#55555b' }))),
+      svg('rect', { width: 2, height: 4, fill: '#55555b' })),
+      svg('pattern', { id: 'untracked', width: 3, height: 3, patternUnits: 'userSpaceOnUse' },
+        svg('rect', { width: 3, height: 3, fill: '#141416' }), svg('rect', { width: 1.2, height: 1.2, fill: '#9a9aa0' }))),
     svg('line', { x1: 0, y1: H + 0.5, x2: W, y2: H + 0.5, stroke: '#1f1f22' }), g, axis,
     svg('text', { x: 4, y: 11, fill: '#55555b', 'font-size': 11 }, pp(max))));
-  box.append(h('div', { class: 'legend' }, order.map(k => h('span', {}, h('span', { class: 'sw', style: { background: colorOf(k) } }), nameOf(k)))));
+  box.append(h('div', { class: 'legend' }, order.map(k => h('span', {}, h('span', { class: k === 'u0' ? 'sw untracked' : 'sw', style: k === 'u0' ? null : { background: colorOf(k) } }), nameOf(k)))));
   return box;
 }
 
